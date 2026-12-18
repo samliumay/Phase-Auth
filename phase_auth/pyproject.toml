@@ -1,6 +1,7 @@
 [project]
 name = "phase-auth"
 version = "0.1.0"
+license = "Apache-2.0"
 description = "Phase-Auth: mutual voice-call authentication with keyed, inaudible all-pass phase patterns (P10 research code)"
 requires-python = ">=3.12,<3.13"
 authors = [{ name = "Umay Şamlı" }]

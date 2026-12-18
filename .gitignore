@@ -12,3 +12,6 @@ phase_auth/cache/
 # Local env and OS files
 .env
 .DS_Store
+
+# Gradio demo local artifacts
+gradio_demo/gmm_cache.pkl

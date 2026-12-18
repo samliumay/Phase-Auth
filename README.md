@@ -154,13 +154,13 @@ print("Active windows:", len(scores), "Correlation scores:", scores)
 
 ## Interactive Gradio Demo
 
-An interactive two-party call simulator and A/B inaudibility listening UI lives in `../gradio_demo/` (with its own isolated `.venv` so `phase_auth/uv.lock` stays untouched):
+An interactive two-party call simulator and A/B inaudibility listening UI lives in `gradio_demo/` (with its own isolated `.venv` so `phase_auth/uv.lock` stays untouched):
 
 ```bash
-../gradio_demo/run_demo.sh
+gradio_demo/run_demo.sh
 ```
 
-See `../gradio_demo/README.md` for presets, CLI flags (`--no-browser`, `--share`), and verification tests.
+See `gradio_demo/README.md` for presets, CLI flags (`--no-browser`, `--share`), and verification tests.
 
 ## Author
 
@@ -168,4 +168,4 @@ Umay Şamlı, TED University (CS 568 Speech Processing). The project idea came f
 
 ## License
 
-To be decided before the first release.
+Apache License 2.0. See [LICENSE](LICENSE).
