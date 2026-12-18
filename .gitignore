@@ -1,0 +1,14 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Cached feature tensors and trained models (rebuilt by `make eval`)
+phase_auth/cache/
+
+# Local env and OS files
+.env
+.DS_Store

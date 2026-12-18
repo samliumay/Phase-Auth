@@ -1,0 +1,63 @@
+# Phase-Auth experiment config. One config for every run; every change gets a line in docs/decisions.md.
+# Paths are relative to this file.
+
+[run]
+seed = 20261201
+dataset_version = "v0.1"
+workers = 20
+
+[audio]
+fs = 16000
+
+[data]
+corpus_dir = "../../benchmark/raw/LibriSpeech"
+manifest_dir = "../../benchmark/data"
+side_seconds = 30.0       # one call direction = 30 s of one speaker (utterances joined)
+sides_per_speaker = 3
+train_speakers = 20       # drawn from dev-clean
+dev_speakers = 20         # the other dev-clean speakers (disjoint from train)
+# test = every test-clean speaker (40)
+
+[carrier]
+window_s = 1.0            # T: one keyed filter per window
+crossfade_s = 0.02        # raised-cosine crossfade between window filters
+margin_s = 0.05           # filter run-in before each window
+sections = 3              # second-order all-pass sections per window (P)
+f_low_hz = 400.0          # keyed pole frequencies are drawn in [f_low, f_high]
+f_high_hz = 3200.0        # (inside the 300-3400 Hz narrowband channel)
+min_spacing_hz = 350.0
+strength = 1.0            # peak group delay as a fraction of the Blauert-Laws threshold curve
+threshold_freqs_hz = [500.0, 1000.0, 2000.0, 4000.0, 8000.0]
+threshold_ms = [3.2, 2.1, 0.9, 1.3, 1.9]   # Blauert and Laws 1978 (as reviewed by Liski et al. 2021)
+
+[detector]
+lpc_order = 16
+frame_s = 0.032
+hop_s = 0.016
+band_low_hz = 250.0
+band_high_hz = 3500.0
+decoys = 8                # public decoy filters per window (normalisation of the scores)
+clock_tolerance = 1       # verifier also tries windows w-1 and w+1
+min_voiced_fraction = 0.25
+active_db = 30.0          # frames within this many dB of the loud frames count as speech
+gmm_components = 8
+target_far = 0.01         # call-level false-accept target used to pick M
+n_windows = 5             # N in the M-of-N rule
+
+[channels]
+names = [
+  "clean", "noise_white_20", "noise_white_10", "babble_10", "reverb_03", "reverb_06",
+  "opus_32k", "opus_16k", "opus_12k", "opus_6k", "g722", "amr_12k2", "amr_4k75", "gsm",
+]
+max_delay_s = 0.02        # every channel except clean adds a random 0-20 ms delay
+
+[attacks]
+names = ["unmarked", "wrong_key", "stale_1", "stale_3", "other_call", "reflection", "random_strong", "griffin_lim"]
+gmm_absent_class = ["unmarked", "wrong_key"]   # the other attacks are never seen in training
+random_strong_sections = 6
+random_strong_radius = 0.97
+griffin_lim_iters = 32
+
+[ablation]
+strengths = [0.5, 1.0, 2.0]
+channels = ["clean", "opus_12k", "amr_12k2", "gsm"]
