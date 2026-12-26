@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Phase-Auth live call</title>
+<link rel="stylesheet" href="/live/font.css">
+<style>
+:root{--ink:#18181b;--sub:#52525b;--line:#d4d4d8;--soft:#f4f4f5;--ok:#1d4ed8;--ok-bg:#eef2fd;--bad:#b42318;--bad-bg:#fcf3f2}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:var(--ink);font:15px/24px "Slide Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:0 auto;padding:24px}
+body.embed main{padding:16px 0}
+body.embed header{display:none}
+h1{margin:0;font-size:28px;line-height:36px}
+header p{margin:4px 0 20px;font-size:16px;color:var(--sub)}
+h2{margin:0;font-size:15px;line-height:24px}
+label{display:block;font-size:13px;line-height:20px;color:var(--sub)}
+select,input{width:100%;height:44px;padding:0 12px;border:1px solid var(--line);border-radius:4px;background:#fff;color:var(--ink);font:inherit}
+input{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px}
+input.differs{border-color:var(--bad);color:var(--bad)}
+button{height:44px;padding:0 20px;border:1px solid var(--line);border-radius:4px;background:#fff;color:var(--ink);font:inherit;cursor:pointer;transition:border-color 120ms ease,background-color 120ms ease}
+button:hover:not(:disabled){border-color:var(--sub)}
+button:disabled{opacity:.45;cursor:default}
+button.main{border-color:var(--ok);background:var(--ok);color:#fff;font-weight:700}
+button.main:hover:not(:disabled){background:#1e40af}
+:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.setup{display:grid;grid-template-columns:1.5fr 1.2fr 1.1fr auto auto;gap:12px;align-items:end}
+#note{min-height:24px;margin:12px 0 0;color:var(--sub)}
+#note.good{color:var(--ok)}#note.bad{color:var(--bad)}
+.stage{display:grid;grid-template-columns:1fr 1.05fr 1fr;gap:32px;margin-top:16px;padding:20px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.side canvas{display:block;width:100%;height:64px;margin:8px 0;background:var(--soft);border-radius:4px}
+.state{font-size:17px;font-weight:700}
+.votes{display:flex;gap:6px;height:14px;margin:8px 0 14px}
+.votes i{width:28px;height:10px;border-radius:2px;background:var(--soft);border:1px solid var(--line)}
+.votes i.y{background:var(--ok);border-color:var(--ok)}
+.votes i.n{background:var(--bad);border-color:var(--bad)}
+.ok{color:var(--ok)}.no{color:var(--bad)}.idle{color:var(--sub)}
+.verdict{display:flex;flex-direction:column;justify-content:center;text-align:center;border-radius:4px;padding:12px;background:var(--soft)}
+.verdict.ok{background:var(--ok-bg)}.verdict.no{background:var(--bad-bg)}
+#big{font-size:32px;line-height:38px;font-weight:700}
+#why{margin-top:8px;color:var(--ink)}
+#clock{margin-top:8px;font-size:13px;color:var(--sub)}
+.attacks{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:16px 0 4px}
+.attacks button{min-height:60px;height:auto;padding:4px 8px;line-height:20px}
+.attacks b{display:block}.attacks span{font-size:13px;color:var(--sub)}
+.attacks button.on{border-color:var(--ok);background:var(--ok-bg)}
+.attacks button.on.danger{border-color:var(--bad);background:var(--bad-bg)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:32px;margin-top:20px}
+.hint{margin:0;font-size:13px;line-height:20px;color:var(--sub)}
+svg{display:block;width:100%;height:auto}
+svg text{font-family:"Slide Sans",system-ui,sans-serif;fill:var(--sub);font-size:12px}
+@media(max-width:800px){.setup,.stage,.cols{grid-template-columns:1fr}.attacks{grid-template-columns:1fr 1fr}main{padding:16px}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Live call</h1><p>You speak, the other caller answers. Both phones hide a keyed pattern in the voice and check each other every second.</p></header>
+
+<div class="setup">
+  <div><label for="mic">Your microphone</label><select id="mic"><option value="">System default</option></select></div>
+  <div><label for="voice">Other caller</label><select id="voice"></select></div>
+  <div><label for="line">Phone line</label><select id="line"></select></div>
+  <button id="check">Test microphone</button>
+  <button id="go" class="main">Start call</button>
+</div>
+<p id="note" role="status">Use the headset microphone, not the laptop. The first call starts with an 8 second microphone test: just talk.</p>
+
+<section class="stage">
+  <div class="side">
+    <h2>You</h2>
+    <canvas id="wave-you"></canvas>
+    <div class="state idle" id="st-you">Not checked yet</div>
+    <div class="votes" id="votes-you" aria-hidden="true"></div>
+    <label for="key-you">Key in your phone</label><input id="key-you" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="verdict" id="verdict" aria-live="polite">
+    <div id="big">No call yet</div>
+    <div id="why">Press Start call.</div>
+    <div id="clock"></div>
+  </div>
+  <div class="side">
+    <h2>Other caller</h2>
+    <canvas id="wave-other"></canvas>
+    <div class="state idle" id="st-other">Not checked yet</div>
+    <div class="votes" id="votes-other" aria-hidden="true"></div>
+    <label for="key-other">Key in the other phone</label><input id="key-other" autocomplete="off" spellcheck="false">
+  </div>
+</section>
+
+<div class="attacks" id="attacks">
+  <button data-a="genuine" class="on"><b>Real caller</b><span>right key, right time</span></button>
+  <button data-a="key" class="danger"><b>Change one key character</b><span>2026 becomes 2027</span></button>
+  <button data-a="clone" class="danger"><b>Perfect voice clone</b><span>same recording, no pattern</span></button>
+  <button data-a="replay" class="danger"><b>Old pattern</b><span>right key, 3 seconds late</span></button>
+</div>
+
+<div class="cols">
+  <section><h2>The hidden pattern of this second</h2>
+    <p class="hint">Lines: where the listening phone expects the three filters. Dots: where they really are.</p>
+    <svg id="poles" viewBox="0 0 540 150" role="img" aria-label="Expected and received filter frequencies"></svg></section>
+  <section><h2>Every second of the call</h2>
+    <p class="hint">Blue passed, red failed, grey is silence. The verdict takes the <span id="need"></span>.</p>
+    <svg id="time" viewBox="0 0 540 150" role="img" aria-label="Checks per second"></svg></section>
+</div>
+</main>
+
+<script>
+"use strict";
+const OPT = /*OPTIONS*/null;
+const $ = id => document.getElementById(id);
+const RECORDED = "recorded";
+if (new URLSearchParams(location.search).has("embed")) document.body.classList.add("embed");
+$("voice").innerHTML = ""; for (const [i, v] of OPT.voices.entries()) $("voice").add(new Option(v.label, v.id, i === 1, i === 1));
+for (const c of OPT.channels) $("line").add(new Option(c.label, c.id, c.id === OPT.channel, c.id === OPT.channel));
+$("need").textContent = `last ${OPT.need} spoken seconds together`;
+$("key-you").value = $("key-other").value = OPT.key;
+
+let ctx = null, stream = null, call = null, mode = "genuine", noise = null, busy = false;
+const live = {you: null, other: null};
+
+function note(text, cls = "") { $("note").textContent = text; $("note").className = cls; }
+async function post(path, query, body, json) {
+  const r = await fetch(`/live/${path}?${new URLSearchParams(query)}`, {method: "POST", body: json ? JSON.stringify(body) : body});
+  const o = await r.json();
+  if (!r.ok) throw new Error(o.error || "The demo server did not answer.");
+  return o;
+}
+
+/* Microphone ------------------------------------------------------------- */
+const HEADSET = /soundcore|headset|bluetooth|buds|airpods|hands-?free|kulakl/i;
+// Brands are endless, so any microphone that is not part of the computer also counts as a headset.
+const BUILT_IN = /chipset|built-?in|internal|digital microphone|stereo microphone|array|analog|hdmi|monitor|webcam|camera|^default/i;
+function findHeadset(devices) {
+  const mics = devices.filter(d => d.kind === "audioinput" && d.label && !["default", "communications"].includes(d.deviceId));
+  return mics.find(d => HEADSET.test(d.label)) || mics.find(d => !BUILT_IN.test(d.label));
+}
+let micTouched = false, tested = null;                 // `tested`: the microphone the last test was for
+async function listMics() {
+  const chosen = $("mic").value;
+  const all = navigator.mediaDevices ? await navigator.mediaDevices.enumerateDevices() : [];
+  $("mic").innerHTML = "";
+  $("mic").add(new Option("System default", ""));
+  for (const d of all) if (d.kind === "audioinput" && d.label && !["default", "communications"].includes(d.deviceId)) $("mic").add(new Option(d.label, d.deviceId));
+  $("mic").add(new Option("No microphone: recorded voice speaks for you", RECORDED));
+  $("mic").value = [...$("mic").options].some(o => o.value === chosen) ? chosen : "";
+}
+const WORKLET = `registerProcessor("tap", class extends AudioWorkletProcessor {
+  constructor() { super(); this.b = new Float32Array(sampleRate); this.n = 0; }
+  process(inputs) {
+    const x = inputs[0][0], len = x ? x.length : 128;
+    let i = 0;
+    while (i < len) {
+      const m = Math.min(len - i, this.b.length - this.n);
+      if (x) this.b.set(x.subarray(i, i + m), this.n); else this.b.fill(0, this.n, this.n + m);
+      this.n += m; i += m;
+      if (this.n === this.b.length) { this.port.postMessage(this.b.slice()); this.n = 0; }
+    }
+    return true;
+  }
+});`;
+async function openAudio(onSecond) {
+  ctx = new AudioContext();
+  await ctx.resume();
+  const url = URL.createObjectURL(new Blob([WORKLET], {type: "text/javascript"}));
+  await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url);
+  let source;
+  if ($("mic").value === RECORDED) {
+    source = new ConstantSourceNode(ctx, {offset: 0}); source.start();
+  } else {
+    if (!navigator.mediaDevices) throw new Error("This browser gives no microphone here. Open the page at 127.0.0.1.");
+    const id = $("mic").value;
+    // The browser's own voice filters would change the speech, so they stay off.
+    const open = d => navigator.mediaDevices.getUserMedia({audio: {deviceId: d ? {exact: d} : undefined,
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1}});
+    stream = await open(id);
+    if (!id && !micTouched) {                          // names are known only after permission: prefer a headset
+      const h = findHeadset(await navigator.mediaDevices.enumerateDevices());
+      if (h) {
+        for (const t of stream.getTracks()) t.stop();
+        stream = await open(h.deviceId);
+        await listMics(); $("mic").value = h.deviceId;
+      }
+    }
+    source = ctx.createMediaStreamSource(stream);
+    stream.getAudioTracks()[0].onended = () => { note("The microphone was disconnected.", "bad"); stop(); };
+    await listMics();
+  }
+  live.you = ctx.createAnalyser(); live.other = ctx.createAnalyser();
+  live.you.fftSize = live.other.fftSize = 2048;
+  const tap = new AudioWorkletNode(ctx, "tap", {numberOfOutputs: 1});
+  const mute = new GainNode(ctx, {gain: 0});
+  source.connect(live.you); source.connect(tap); tap.connect(mute).connect(ctx.destination);
+  live.other.connect(ctx.destination);
+  tap.port.onmessage = e => onSecond(e.data);
+}
+function closeAudio() {
+  if (stream) for (const t of stream.getTracks()) { t.onended = null; t.stop(); }
+  if (ctx) ctx.close();
+  ctx = stream = live.you = live.other = null;
+}
+function plain(e) {
+  if (e.name === "NotAllowedError") return "The browser blocked the microphone. Allow it in the address bar, or choose the recorded voice.";
+  if (e.name === "NotFoundError" || e.name === "OverconstrainedError") return "This microphone was not found. Pick another one, or choose the recorded voice.";
+  return e.message;
+}
+
+$("mic").onchange = () => { micTouched = true; tested = noise = null; };
+$("check").onclick = testMic;
+async function testMic() {                             // true when the voice is good enough
+  if (busy || call) return false;
+  if ($("mic").value === RECORDED) { note("The recorded voice needs no test.", "good"); return true; }
+  let good = false, waiting = 0;
+  busy = true; buttons();
+  const parts = [], total = 8;
+  try {
+    note("Opening the microphone.");
+    await new Promise((done, fail) => openAudio(x => {
+      // the first second of a microphone can be empty, above all over Bluetooth
+      if (!parts.length && (waiting++ < 1 || (waiting < 8 && x.every(v => Math.abs(v) < 1e-6)))) return;
+      parts.push(x);
+      const s = parts.length;
+      if (s < total) note(`Keep talking normally. ${total - s} seconds left.`);
+      else done();
+    }).then(() => note("Talk now, as in a normal call."), fail));
+    const sr = ctx.sampleRate, all = new Float32Array(total * sr);
+    parts.slice(0, total).forEach((p, i) => all.set(p, i * sr));
+    closeAudio();
+    note("Testing your voice.");
+    const r = await post("check", {sr, channel: $("line").value, mic: $("mic").selectedOptions[0].text}, all);
+    noise = r.noise_rms; tested = $("mic").value; good = r.verdict === "good";
+    const name = $("mic").selectedOptions[0].text;
+    const facts = `${r.passed} of ${r.spoken} spoken seconds passed`;
+    if (r.verdict === "good") note(`Ready with ${name}. ${facts}.`, "good");
+    else if (r.verdict === "quiet") note("Too little speech was heard. Move closer, or pick another microphone.", "bad");
+    else note(`Weak with ${name}: ${facts}. Speak closer or pick the headset, then test again. Start call goes on anyway.`, "bad");
+  } catch (e) { closeAudio(); note(plain(e), "bad"); }
+  busy = false; buttons();
+  return good;
+}
+
+/* Call ------------------------------------------------------------------- */
+$("go").onclick = () => call ? stop() : start();
+async function start() {
+  if (busy) return;
+  if ($("mic").value !== RECORDED && tested !== $("mic").value && !(await testMic())) return;
+  busy = true; buttons();
+  setMode("genuine"); $("key-you").value = $("key-other").value = OPT.key; markKeys();
+  const c = {sid: null, t0: 0, rows: [], queue: [], sending: false, events: []};
+  try {
+    note("Connecting.");
+    await openAudio(x => { c.queue.push(x); pump(c); });
+    const sr = ctx.sampleRate, recorded = $("mic").value === RECORDED;
+    const first = OPT.voices[$("voice").value === OPT.voices[0].id ? 1 : 0].id;
+    const o = await post("start", {}, {sr, channel: $("line").value, key_you: $("key-you").value, key_other: $("key-other").value,
+      voice: $("voice").value, noise_rms: noise, recorded_you: recorded ? first : null, mic: $("mic").selectedOptions[0].text}, true);
+    c.sr = sr; c.recorded = recorded; c.queue = [];        // audio from before the call is dropped
+    c.t0 = ctx.currentTime + 1.0;
+    c.sid = o.sid; call = c;
+    play(c, 0, o.pcm);
+    big("", "Listening", `The first verdict needs ${OPT.need} seconds of speech from each side.`);
+    note(recorded ? "A recorded voice speaks for you. Its sound is not played." : "The call is running and is saved on this computer. Talk whenever you like.");
+    draw(c);
+  } catch (e) { closeAudio(); note(plain(e), "bad"); }
+  busy = false; buttons();
+}
+function stop(text) {
+  if (!call) return;
+  call = null; closeAudio(); buttons();
+  $("clock").textContent = "Call ended";
+  note(text || "The call has ended. Its sound is saved in code/gradio_demo/recordings on this computer.");
+}
+async function pump(c) {
+  if (c.sending || !c.sid || c !== call) return;
+  c.sending = true;
+  while (c.queue.length && c === call) {
+    const x = c.queue.shift();
+    try {
+      const r = await post("block", {sid: c.sid, sr: c.sr}, c.recorded ? new Uint8Array() : x);
+      if (c !== call) return;
+      play(c, r.k + 1, r.pcm); c.rows.push(r); c.events = r.events; draw(c);
+    } catch (e) { if (c === call) { note(e.message, "bad"); stop(e.message); } return; }
+  }
+  c.sending = false;
+}
+function play(c, k, b64) {
+  const bytes = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)), pcm = new Int16Array(bytes.buffer);
+  const buf = ctx.createBuffer(1, pcm.length, 16000), d = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) d[i] = pcm[i] / 32768;
+  const s = new AudioBufferSourceNode(ctx, {buffer: buf});
+  s.connect(live.other);
+  if (ctx.currentTime > c.t0 + k) c.t0 = ctx.currentTime + 0.3 - k;   // late once: shift, then stay smooth
+  s.start(c.t0 + k);
+}
+
+/* Keys and attacks --------------------------------------------------------- */
+function setMode(m) {
+  mode = m;
+  for (const b of $("attacks").children) b.classList.toggle("on", b.dataset.a === m);
+}
+function markKeys() { $("key-other").classList.toggle("differs", $("key-you").value.trim() !== $("key-other").value.trim()); }
+async function send() {
+  if (!call) return;
+  const server = mode === "key" ? "genuine" : mode;
+  try { const r = await post("control", {sid: call.sid}, {key_you: $("key-you").value, key_other: $("key-other").value, mode: server}, true);
+    if (call) { call.events = r.events; draw(call); } } catch (e) { note(e.message, "bad"); }
+}
+$("attacks").onclick = e => {
+  const b = e.target.closest("button"); if (!b || b.disabled) return;
+  const base = $("key-you").value;
+  if (b.dataset.a === "key") {
+    const last = base.slice(-1), other = /\d/.test(last) ? String((+last + 1) % 10) : (last === "x" ? "y" : "x");
+    $("key-other").value = base.slice(0, -1) + other;
+  } else $("key-other").value = base;
+  setMode(b.dataset.a); markKeys(); send();
+};
+let typing;
+for (const id of ["key-you", "key-other"]) $(id).oninput = () => {
+  markKeys();
+  setMode($("key-you").value.trim() !== $("key-other").value.trim() ? "key" : "genuine");
+  clearTimeout(typing); typing = setTimeout(send, 500);
+};
+
+/* Drawing ---------------------------------------------------------------- */
+function buttons() {
+  $("go").textContent = call ? "End call" : "Start call";
+  $("go").classList.toggle("main", !call);
+  $("go").disabled = busy; $("check").disabled = busy || !!call;
+  for (const id of ["mic", "voice", "line"]) $(id).disabled = busy || !!call;
+  for (const b of $("attacks").children) b.disabled = !call;
+}
+function big(cls, title, text) { $("verdict").className = "verdict " + cls; $("big").className = cls; $("big").textContent = title; $("why").textContent = text; }
+function side(id, s) {
+  const words = {VERIFIED: ["ok", "Verified"], REJECTED: ["no", "Rejected"], WARMING_UP: ["idle", "Collecting speech"], UNVERIFIED: ["idle", "Silent for too long"]}[s.state];
+  const quiet = !s.active && s.state === "VERIFIED" ? ", silent now" : "";
+  $("st-" + id).className = "state " + words[0]; $("st-" + id).textContent = words[1] + quiet;
+  $("votes-" + id).innerHTML = Array.from({length: OPT.need}, (_, i) => `<i class="${i < s.votes.length ? (s.votes[i] ? "y" : "n") : ""}"></i>`).join("");
+}
+function draw(c) {
+  const r = c.rows.at(-1);
+  if (r) {
+    side("you", r.you); side("other", r.other);
+    const bad = [r.you, r.other].map(s => s.state === "REJECTED");
+    const alarm = r.alarm_s ? ` The alarm came after ${r.alarm_s} s.` : "";
+    if (r.double) big("ok", "Double approved", "Each phone has verified the other.");
+    else if (bad[0] && bad[1]) big("no", "Not verified", "Both checks fail: the two keys do not match." + alarm);
+    else if (bad[1]) big("no", "Do not trust this voice", "The other caller's voice carries no valid pattern." + alarm);
+    else if (bad[0]) big("no", "Your voice is not verified", "Speak closer to the microphone, or check the line.");
+    else big("", "Listening", r.you.state === "VERIFIED" ? "You are verified. Waiting for the other caller." : r.other.state === "VERIFIED" ? "The other caller is verified. Your turn to speak." : `Each side needs ${OPT.need} seconds of speech.`);
+    $("clock").textContent = `${r.k + 1} s`;
+  }
+  poles(r); time(c);
+}
+function poles(r) {
+  const X = f => 96 + (f - 300) / 3000 * 428;
+  let h = "";
+  for (const [i, [id, name]] of [["you", "Your voice"], ["other", "Other voice"]].entries()) {
+    const y = 34 + i * 56;
+    h += `<text x="0" y="${y + 4}">${name}</text><line x1="96" x2="524" y1="${y}" y2="${y}" stroke="#d4d4d8"/>`;
+    if (!r) continue;
+    const s = r[id], speaking = id === "you" ? s.active : s.talking, match = s.sent.length && s.sent.every((f, j) => f === s.expected[j]);
+    for (const f of s.expected) h += `<line x1="${X(f)}" x2="${X(f)}" y1="${y - 18}" y2="${y + 18}" stroke="#52525b" stroke-width="2"/>`;
+    if (!speaking) h += `<text x="524" y="${y - 20}" text-anchor="end">silent</text>`;
+    else if (!s.sent.length) h += `<text x="524" y="${y - 20}" text-anchor="end" style="fill:#b42318">no pattern in this voice</text>`;
+    else for (const f of s.sent) h += `<circle cx="${X(f)}" cy="${y}" r="7" fill="${match ? "#1d4ed8" : "#b42318"}"/>`;
+  }
+  for (const f of [400, 1000, 2000, 3000]) h += `<text x="${X(f)}" y="136" text-anchor="middle">${f} Hz</text>`;
+  $("poles").innerHTML = h;
+}
+function time(c) {
+  const N = 30, from = Math.max(0, c.rows.length - N), w = 428 / N, X = k => 96 + (k - from) * w;
+  let h = `<text x="0" y="38">You</text><text x="0" y="94">Other caller</text>`;
+  for (const r of c.rows.slice(from)) for (const [i, id] of ["you", "other"].entries()) {
+    const p = r[id].passed, col = p === null ? "#f4f4f5" : p ? "#1d4ed8" : "#b42318";
+    h += `<rect x="${X(r.k) + 1}" y="${20 + i * 56}" width="${w - 2}" height="28" rx="1" fill="${col}"/>`;
+  }
+  let lastX = -99;
+  for (const e of c.events) if (e.k >= from && e.k <= from + N) {
+    const x = X(e.k), end = x > 400;
+    h += `<line x1="${x}" x2="${x}" y1="14" y2="112" stroke="${e.bad ? "#b42318" : "#1d4ed8"}" stroke-width="1.5"/>`;
+    if (x - lastX > 88) { h += `<text x="${x}" y="10" text-anchor="${end ? "end" : "start"}" style="fill:${e.bad ? "#b42318" : "#1d4ed8"}">${e.text}</text>`; lastX = x; }
+  }
+  for (let k = from - from % 5; k <= from + N; k += 5) if (k >= from) h += `<text x="${X(k)}" y="136" text-anchor="middle">${k} s</text>`;
+  $("time").innerHTML = h;
+}
+function waves() {
+  for (const id of ["you", "other"]) {
+    const cv = $("wave-" + id), W = cv.clientWidth * devicePixelRatio, H = 64 * devicePixelRatio;
+    if (cv.width !== W) { cv.width = W; cv.height = H; }
+    const g = cv.getContext("2d"); g.clearRect(0, 0, W, H);
+    const a = live[id], d = new Float32Array(2048); if (a) a.getFloatTimeDomainData(d);
+    const peak = Math.max(id === "you" ? 0.05 : 0.3, ...d.map(Math.abs));
+    g.strokeStyle = "#18181b"; g.lineWidth = 1.5 * devicePixelRatio; g.beginPath();
+    for (let i = 0; i < 512; i++) { const x = i / 511 * W, y = H / 2 - d[i * 4] / peak * H * 0.42; i ? g.lineTo(x, y) : g.moveTo(x, y); }
+    g.stroke();
+  }
+  requestAnimationFrame(waves);
+}
+buttons(); listMics(); waves(); draw({rows: [], events: []});
+for (const id of ["you", "other"]) $("votes-" + id).innerHTML = "<i></i>".repeat(OPT.need);
+addEventListener("pagehide", closeAudio);
+</script>
+</body>
+</html>

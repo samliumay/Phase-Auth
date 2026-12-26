@@ -40,12 +40,27 @@ class Direction(enum.Enum):
                 return Direction.A_TO_B
 
 
+def derive_call_key(master_key: bytes, n_x: int, n_y: int) -> bytes:
+    """Derive the 32-byte per-call key `K_call = HKDF-SHA256(K_master, salt=n_X|n_Y)` (RFC 5869).
+
+    A leaked `K_call` exposes one call only. This is not forward secrecy: a leaked
+    `master_key` exposes every call. The v0.1 experiments draw `CallContext.key`
+    directly from the run seed and do not call this function.
+    """
+    if not master_key:
+        raise ValueError("master_key must be non-empty bytes")
+    salt = n_x.to_bytes(8, "big", signed=False) + n_y.to_bytes(8, "big", signed=False)
+    prk = hmac.new(salt, master_key, hashlib.sha256).digest()  # HKDF-Extract
+    # HKDF-Expand for L = 32 bytes is the single block T(1) = HMAC(PRK, info | 0x01)
+    return hmac.new(prk, b"phase-auth call key" + b"\x01", hashlib.sha256).digest()
+
+
 @dataclass(frozen=True)
 class CallContext:
     """Shared cryptographic session state held by both endpoints of a call.
 
     Attributes:
-        key: Shared secret key bytes (256-bit / 32 bytes in v0.1).
+        key: Per-call secret key bytes `K_call` (256-bit / 32 bytes in v0.1).
         n_x: Non-negative 64-bit call counter for endpoint X.
         n_y: Non-negative 64-bit call counter for endpoint Y.
         start_window: Absolute window index on the shared clock at sample 0.

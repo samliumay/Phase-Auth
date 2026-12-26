@@ -144,6 +144,8 @@ def lpc_residual(x: np.ndarray, order: int, frame_len: int, hop_len: int) -> np.
         if r[0] < 1e-12 or not np.all(np.isfinite(r)):
             res = seg
         else:
+            # Tikhonov-regularized Yule-Walker: (R + 1e-5 * r[0] * I) a = -r_{1..p}
+            # prevents ill-conditioning on low-energy or near-sinusoidal frames.
             r0 = r.copy()
             r0[0] *= 1.0 + 1e-5
             try:
@@ -232,6 +234,10 @@ def residual_group_delay_profile(
     pad = np.zeros((len(frames), _PULSE_FFT), dtype=np.float64)
     pad[:, :_PULSE_WIN] = segs
 
+    # Exact DFT group-delay identity (no phase unwrapping):
+    #   tau(w) = -d/dw arg X(w) = Re{ X_n(w) * conj(X(w)) } / |X(w)|^2,
+    # where X_n(w) = DFT{ n * x[n] }. Subtracting each frame's magnitude-weighted
+    # mean cancels pulse offset and constant channel delay.
     spec = np.fft.rfft(pad, axis=1)[:, band]
     spec_r = np.fft.rfft(pad * _N_IDX_FFT, axis=1)[:, band]
 
@@ -275,6 +281,9 @@ def _stft_phase_coherence(
         return 0.0
     peaks = _PULSE_HALF + np.argmax(np.abs(frames[:, _PULSE_HALF : frame_len - _PULSE_HALF]), axis=1)
     segs = frames[np.arange(len(frames))[:, None], peaks[:, None] + _REL_PULSE] * _WIN_PULSE[None, :]
+    # Circularly rotate the centered pulse peak from n = N/2 to n = 0 (zero-phase
+    # alignment) so an un-dispersed impulse has zero linear phase slope across bins,
+    # maximizing the unit-phasor resultant length |mean_k(X[k] / |X[k]|)|.
     segs_z = np.fft.ifftshift(segs, axes=1)
     spec = np.fft.rfft(segs_z, n=_PULSE_FFT, axis=1)[:, band_mask]
     phasors = spec / (np.abs(spec) + 1e-10)
@@ -356,7 +365,7 @@ def extract_signal_features(
     carrier_cfg: CarrierConfig,
     det_cfg: DetectorConfig,
     strength: float | None = None,
-    quality_gate_top_frac: float = 1.0,
+    quality_gate_top_frac: float | None = None,
 ) -> list[WindowFeatures]:
     """Extract window-by-window 12-D candidate phase features for a received speech side.
 
@@ -373,16 +382,23 @@ def extract_signal_features(
         carrier_cfg: Carrier configuration matching the transmitter.
         det_cfg: Detector feature-extraction configuration.
         strength: Optional embedding strength multiplier override.
+        quality_gate_top_frac: Optional override for `det_cfg.quality_gate_top_frac`
+            in `(0, 1]` (fraction of sharpest active frames to retain per window
+            when more than 8 active frames exist; `1.0` disables gating).
 
     Returns:
         List of `len(y) // carrier_cfg.window` `WindowFeatures` objects.
 
     Raises:
-        ValueError: If `y` is not 1-D or `frame_len <= _PULSE_WIN`.
+        ValueError: If `y` is not 1-D, `frame_len <= _PULSE_WIN`, or
+            `quality_gate_top_frac` is outside `(0, 1]`.
     """
     y = np.asarray(y, dtype=np.float64)
     if y.ndim != 1:
         raise ValueError(f"extract_signal_features expects a 1-D mono signal, got shape {y.shape}")
+    q_frac = det_cfg.quality_gate_top_frac if quality_gate_top_frac is None else quality_gate_top_frac
+    if not (0.0 < q_frac <= 1.0):
+        raise ValueError(f"quality_gate_top_frac must be in (0, 1], got {q_frac}")
     fs = carrier_cfg.fs
     win = carrier_cfg.window
     frame_len = int(round(det_cfg.frame_s * fs))
@@ -416,11 +432,11 @@ def extract_signal_features(
 
         active_fidx = all_fidx[amask]
         e = lpc_residual(seg, det_cfg.lpc_order, frame_len, hop_len)
-        if 0.0 < quality_gate_top_frac < 1.0 and len(active_fidx) > 8:
+        if 0.0 < q_frac < 1.0 and len(active_fidx) > 8:
             # Optional frame-quality gate: retain the sharpest glottal-pulse frames
             # (highest residual log-kurtosis + log-crest) to suppress diffuse noise/reverb tails.
             q_lk, q_lc = _frame_log_kurtosis_and_crest(e, active_fidx)
-            k_keep = max(8, int(round(len(active_fidx) * quality_gate_top_frac)))
+            k_keep = max(8, int(round(len(active_fidx) * q_frac)))
             keep_idx = np.sort(np.argsort(q_lk + q_lc)[-k_keep:])
             active_fidx = active_fidx[keep_idx]
         band_freqs, gd_profile = residual_group_delay_profile(

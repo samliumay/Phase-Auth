@@ -104,6 +104,8 @@ def compute_eer_and_auc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> EerRe
             eer = float(0.5 * (fpr[idx] + fnr[idx]))
             thresh = float(thresholds[idx])
         else:
+            # Linear crossing along segment [i, j] where diff = FPR - FNR changes sign:
+            # solve FPR_i + alpha*(FPR_j - FPR_i) == FNR_i + alpha*(FNR_j - FNR_i).
             j = int(cross[0])
             i = j - 1
             denom = (fpr[j] - fpr[i]) - (fnr[j] - fnr[i])

@@ -57,13 +57,13 @@ Receiver (Rx, blind)
 
 | Attack | Threat family | Why it fails |
 |---|---|---|
-| `unmarked` | A1 (clone / unmarked voice) | No keyed phase dispersion; 0.00-0.03% Call FAR |
-| `wrong_key` | A1 (wrong secret key) | Independent random poles; 0.45-2.23% Call FAR |
+| `unmarked` | A1 (unmarked voice; no synthetic clone tested) | No keyed phase dispersion; 0.00-0.20% Call FAR |
+| `wrong_key` | A1 (wrong secret key) | Independent random poles; 0.59-2.46% Call FAR |
 | `stale_1` | A2 (1 s replay) | Intentionally inside `w +/- 1` clock tolerance (documented trade-off) |
 | `stale_3`, `other_call` | A2 (stale window / old call) | Window index `w` and counters `(n_X, n_Y)` rotate the HMAC key |
 | `reflection` | A3 (opposite direction) | Domain tag `A->B` vs `B->A` isolates directions completely |
-| `random_strong` | A4 (strong random all-pass) | 8 public decoys normalize away unkeyed phase dispersion (0.03-0.49% FAR) |
-| `griffin_lim` | A5 (phase removal) | Destroying phase fails safely to rejection (0.00-2.40% FAR) |
+| `random_strong` | A4 (strong random all-pass) | 8 public decoys normalize away unkeyed phase dispersion (0.00-0.49% FAR) |
+| `griffin_lim` | A5 (phase removal) | Destroying phase fails safely to rejection (0.00-1.72% FAR) |
 
 Out of scope: a live man-in-the-middle who relays the real caller's audio in real time or copies the current window
 onto different words (Phase-Auth certifies continuous key possession by both endpoints, not word-level binding).
@@ -154,13 +154,13 @@ print("Active windows:", len(scores), "Correlation scores:", scores)
 
 ## Interactive Gradio Demo
 
-An interactive two-party call simulator and A/B inaudibility listening UI lives in `gradio_demo/` (with its own isolated `.venv` so `phase_auth/uv.lock` stays untouched):
+A live call (you speak into a headset, a recorded voice answers, keys and attacks change during the call), a two-party call simulator and an A/B listening screen live in `gradio_demo/` (with its own isolated `.venv` so `phase_auth/uv.lock` stays untouched):
 
 ```bash
 gradio_demo/run_demo.sh
 ```
 
-See `gradio_demo/README.md` for presets, CLI flags (`--no-browser`, `--share`), and verification tests.
+See `gradio_demo/README.md` for the live call, presets, CLI flags (`--no-browser`, `--share`), and verification tests.
 
 ## Author
 

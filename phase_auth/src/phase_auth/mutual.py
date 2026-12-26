@@ -16,7 +16,7 @@ import enum
 import hashlib
 import json
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -99,38 +99,60 @@ def _select_test_pairs(cfg: Config) -> list[CallPair]:
     return pairs
 
 
-def _sliding_status(
-    active: list[bool], scores: list[float | None], rule: DecisionRule
+def sliding_status(
+    active: list[bool],
+    scores: list[float | None],
+    rule: DecisionRule,
+    stale_inactive_limit: int | None = 3,
 ) -> list[dict[str, Any]]:
     """Compute per-window machine verification state using the sliding M-of-N rule.
 
-    Inactive (silent) windows leave the sliding active-window buffer unchanged
-    and hold the previous pass count and status.
+    Short inactive (silent) pauses leave the sliding active-window buffer unchanged
+    and hold the previous pass count and status. If `stale_inactive_limit`
+    consecutive windows fail VAD (default 3 s), the pass buffer is cleared and any
+    post-warmup endpoint drops to `"UNVERIFIED"` so silence injection cannot freeze
+    `"VERIFIED"` indefinitely.
 
     Args:
         active: Per-window boolean VAD flags.
         scores: Per-window detector scores (`None` for inactive windows).
         rule: Sliding M-of-N `DecisionRule`.
+        stale_inactive_limit: Consecutive inactive windows before clearing
+            `recent_passes` (`None` or `<= 0` disables timeout).
 
     Returns:
         List of per-window status dicts containing `status` in
-        `{"WARMING_UP", "VERIFIED", "REJECTED"}`.
+        `{"WARMING_UP", "VERIFIED", "REJECTED", "UNVERIFIED"}`.
     """
     recent_passes: list[bool] = []
+    warmed_up = False
+    consecutive_inactive = 0
     out: list[dict[str, Any]] = []
     for act, sc in zip(active, scores, strict=True):
         if act and sc is not None:
-            passed = sc > rule.threshold
+            consecutive_inactive = 0
+            passed: bool | None = sc > rule.threshold
             recent_passes.append(passed)
             if len(recent_passes) > rule.n:
                 recent_passes.pop(0)
+            if len(recent_passes) >= rule.n:
+                warmed_up = True
         else:
             passed = None
+            consecutive_inactive += 1
+            if (
+                stale_inactive_limit is not None
+                and stale_inactive_limit > 0
+                and consecutive_inactive >= stale_inactive_limit
+            ):
+                recent_passes.clear()
 
         count = sum(1 for p in recent_passes if p)
         seen = len(recent_passes)
-        if seen < rule.n:
+        if not warmed_up:
             status = "WARMING_UP"
+        elif seen < rule.n:
+            status = "UNVERIFIED"
         elif count >= rule.m:
             status = "VERIFIED"
         else:
@@ -149,7 +171,7 @@ def _sliding_status(
     return out
 
 
-def _mutual_state(state_b_checks_a: str, state_a_checks_b: str) -> str:
+def mutual_state(state_b_checks_a: str, state_a_checks_b: str) -> str:
     """Combine both endpoints' statuses into the joint mutual call state.
 
     Returns one of `"WARMING_UP"`, `"DOUBLE_APPROVED"`, `"BOTH_FAILED"`,
@@ -178,11 +200,15 @@ def simulate_mutual_call(
     """Simulate one full two-way call between Caller A and Caller B.
 
     Note on hijack latency indexing:
-        For `MID_CALL_HIJACK`, `hijack_detection_delay_s` records the 0-based
-        window offset `sec - HIJACK_SECOND` of the first post-hijack window that
-        is not `DOUBLE_APPROVED` (`0` means rejection triggered on window `15`,
-        after 1 s of hijacked speech `[15s..16s)`; `1` means rejection triggered
-        on window `16`, after 2 s of hijacked speech `[15s..17s)`).
+        For `MID_CALL_HIJACK`, `hijack_detection_delay_s` records the 1-indexed
+        window completion time `(sec - HIJACK_SECOND) + 1` of the first
+        post-hijack window in which Machine A no longer verifies B (`1` means rejection
+        triggered at the end of window `15`, after 1.0 s of hijacked speech
+        `[15s..16s)`; `2` means rejection triggered at the end of window `16`,
+        after 2.0 s of hijacked speech `[15s..17s)`). It is `None` when A never
+        rejects B, and also when A did not verify B in the last window before the
+        splice (`verified_before_hijack` is `False`), because that rejection was not
+        caused by the hijack. A false rejection of Caller A by Machine B never counts.
 
     Args:
         pair: Paired speakers A and B.
@@ -245,20 +271,23 @@ def simulate_mutual_call(
     sc_ba = [detector.score_window(f.candidates) if f.active else None for f in feats_b_to_a[:n_win]]
 
     # Machine B verifies Caller A (using A->B stream); Machine A verifies Caller B (using B->A stream)
-    trace_b_checks_a = _sliding_status(act_ab, sc_ab, rule)
-    trace_a_checks_b = _sliding_status(act_ba, sc_ba, rule)
+    trace_b_checks_a = sliding_status(act_ab, sc_ab, rule)
+    trace_a_checks_b = sliding_status(act_ba, sc_ba, rule)
 
     windows: list[dict[str, Any]] = []
     post_warmup_states: list[str] = []
     pre_hijack_states: list[str] = []
     post_hijack_states: list[str] = []
     first_hijack_alert_s: int | None = None
+    verified_before_hijack = (
+        n_win >= HIJACK_SECOND and trace_a_checks_b[HIJACK_SECOND - 1]["status"] == "VERIFIED"
+    )
 
     for sec in range(n_win):
         w = ctx.start_window + sec
         st_b_a = trace_b_checks_a[sec]["status"]
         st_a_b = trace_a_checks_b[sec]["status"]
-        m_st = _mutual_state(st_b_a, st_a_b)
+        m_st = mutual_state(st_b_a, st_a_b)
 
         if m_st != "WARMING_UP":
             post_warmup_states.append(m_st)
@@ -267,8 +296,8 @@ def simulate_mutual_call(
                 pre_hijack_states.append(m_st)
             if sec >= HIJACK_SECOND:
                 post_hijack_states.append(m_st)
-                if first_hijack_alert_s is None and m_st != "DOUBLE_APPROVED":
-                    first_hijack_alert_s = sec - HIJACK_SECOND
+                if verified_before_hijack and first_hijack_alert_s is None and st_a_b != "VERIFIED":
+                    first_hijack_alert_s = (sec - HIJACK_SECOND) + 1
 
         if include_timeline:
             flt_ab = window_filter(ctx, Direction.A_TO_B, w, cfg.carrier)
@@ -308,6 +337,7 @@ def simulate_mutual_call(
         result["hijack_second"] = HIJACK_SECOND
         result["pre_hijack_approved_pct"] = _rate(pre_hijack_states, "DOUBLE_APPROVED")
         result["post_hijack_rejected_pct"] = round(100.0 - _rate(post_hijack_states, "DOUBLE_APPROVED"), 2)
+        result["verified_before_hijack"] = verified_before_hijack
         result["hijack_detection_delay_s"] = first_hijack_alert_s
     if include_timeline:
         result["windows"] = windows
@@ -339,7 +369,9 @@ def run_mutual_experiments(cfg: Config, run_dir: Path) -> Path:
     meta = json.loads((run_dir / "run_meta.json").read_text())
     r_raw = meta["decision_rules"]["gmm"]
     rule = DecisionRule(threshold=float(r_raw["threshold"]), m=int(r_raw["m"]), n=int(r_raw["n"]))
-    model_path = cfg.cache_dir / "gmm_multi.pkl"
+    model_path = run_dir / "gmm_multi.pkl"
+    if not model_path.exists():  # runs before 2026-12-22 kept the model only in the shared cache
+        model_path = cfg.cache_dir / "gmm_multi.pkl"
     if not model_path.exists():
         raise FileNotFoundError(f"Trained GMM model not found at {model_path}; run `make eval` first.")
 
@@ -386,7 +418,9 @@ def run_mutual_experiments(cfg: Config, run_dir: Path) -> Path:
                     float(np.mean([c["post_hijack_rejected_pct"] for c in subset])), 2
                 )
                 row["mean_hijack_detect_s"] = round(float(np.mean(delays)), 2) if delays else None
-                row["hijacks_caught"] = f"{len(delays)}/{len(subset)}"
+                # Denominator: calls in which A verified B in the last window before the splice
+                row["hijacks_caught"] = f"{len(delays)}/{sum(c['verified_before_hijack'] for c in subset)}"
+                row["hijack_detect_counts"] = {str(d): delays.count(d) for d in sorted(set(delays))}
             agg_rows.append(row)
 
     featured_calls = [c for c in all_calls if c["pair_id"] in featured_ids]
@@ -439,8 +473,3 @@ def print_mutual_report(payload: dict[str, Any]) -> None:
             f"{r['channel']:10s}  {r['scenario']:16s}  {r['b_verifies_a_pct']:8.2f}  "
             f"{r['a_verifies_b_pct']:8.2f}  {r['double_approved_pct']:8.2f}  {extra}"
         )
-
-
-def copy_context_with_key(ctx: CallContext, key: bytes) -> CallContext:
-    """Return a copy of `ctx` with a replaced secret `key`."""
-    return replace(ctx, key=key)

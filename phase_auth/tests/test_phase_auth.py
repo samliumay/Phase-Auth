@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +21,7 @@ from phase_auth.carrier import (
 )
 from phase_auth.channels import ChannelKind, apply_channel
 from phase_auth.config import load_config
+from phase_auth.data import SideRecord
 from phase_auth.detectors import CorrelationDetector, GmmDetector, RandomDetector
 from phase_auth.features import (
     FEATURE_NAMES,
@@ -27,7 +30,7 @@ from phase_auth.features import (
     lpc_residual,
     residual_group_delay_profile,
 )
-from phase_auth.keys import CallContext, Direction, keyed_rng, window_key
+from phase_auth.keys import CallContext, Direction, derive_call_key, keyed_rng, window_key
 from phase_auth.metrics import (
     DecisionRule,
     call_accept_rate,
@@ -36,7 +39,15 @@ from phase_auth.metrics import (
     m_of_n_accept_trace,
     mean_time_to_accept,
 )
-from phase_auth.mutual import _mutual_state, _sliding_status
+from phase_auth.mutual import (
+    HIJACK_SECOND,
+    CallPair,
+    MutualScenario,
+    mutual_state,
+    simulate_mutual_call,
+    sliding_status,
+)
+from phase_auth.runner import _cache_path
 
 
 def _synthetic_voiced_speech(
@@ -76,6 +87,25 @@ def test_key_schedule_separation() -> None:
     assert len(k_ab) == 32
     assert k_ab == window_key(ctx, Direction.A_TO_B, 500)
     assert len({k_ab, k_ba, k_next_w, k_next_call, k_wrong}) == 5
+
+
+def test_call_key_derivation_matches_hkdf_and_separates_calls() -> None:
+    k = derive_call_key(b"\x0b" * 32, 1, 2)
+    # Independent HKDF-SHA256 computation (RFC 5869, one output block)
+    prk = hmac.new((1).to_bytes(8, "big") + (2).to_bytes(8, "big"), b"\x0b" * 32, "sha256").digest()
+    assert k == hmac.new(prk, b"phase-auth call key\x01", "sha256").digest()
+    assert len({k, derive_call_key(b"\x0b" * 32, 2, 2), derive_call_key(b"\x0c" * 32, 1, 2)}) == 3
+    with pytest.raises(ValueError):
+        derive_call_key(b"", 1, 2)
+
+
+def test_feature_cache_name_changes_with_config() -> None:
+    """A changed carrier must not reuse features extracted with the old one."""
+    cfg = load_config()
+    other = replace(cfg, carrier=replace(cfg.carrier, min_spacing_hz=300.0))
+    a = _cache_path(cfg, "test", "clean", "genuine", 1.0)
+    assert a == _cache_path(cfg, "test", "clean", "genuine", 1.0)
+    assert a != _cache_path(other, "test", "clean", "genuine", 1.0)
 
 
 def test_key_schedule_determinism_and_validation() -> None:
@@ -377,7 +407,7 @@ def test_mutual_sliding_status_and_double_approval() -> None:
     # 4 warmup windows, then verified at index 4, then 2 failures drop count to 3/5 -> REJECTED
     active = [True, True, True, True, True, True, True]
     scores: list[float | None] = [1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0]
-    tr = _sliding_status(active, scores, rule)
+    tr = sliding_status(active, scores, rule)
     assert [t["status"] for t in tr] == [
         "WARMING_UP",
         "WARMING_UP",
@@ -388,17 +418,156 @@ def test_mutual_sliding_status_and_double_approval() -> None:
         "REJECTED",
     ]
 
-    # Inactive (silent) windows hold the sliding buffer steady without dropping VERIFIED
+    # Short inactive pauses (< stale_inactive_limit=3) hold the sliding buffer steady
     active_gap = [True, True, True, True, True, False, False]
     scores_gap: list[float | None] = [1.0, 1.0, 1.0, 1.0, 1.0, None, None]
-    tr_gap = _sliding_status(active_gap, scores_gap, rule)
+    tr_gap = sliding_status(active_gap, scores_gap, rule)
     assert [t["status"] for t in tr_gap[-3:]] == ["VERIFIED", "VERIFIED", "VERIFIED"]
     assert tr_gap[-1]["window_pass"] is None
     assert tr_gap[-1]["recent_pass_count"] == 5
 
-    assert _mutual_state("WARMING_UP", "VERIFIED") == "WARMING_UP"
-    assert _mutual_state("VERIFIED", "WARMING_UP") == "WARMING_UP"
-    assert _mutual_state("VERIFIED", "VERIFIED") == "DOUBLE_APPROVED"
-    assert _mutual_state("VERIFIED", "REJECTED") == "B_REJECTED"
-    assert _mutual_state("REJECTED", "VERIFIED") == "A_REJECTED"
-    assert _mutual_state("REJECTED", "REJECTED") == "BOTH_FAILED"
+    # Extended silence (>= stale_inactive_limit=3) clears recent_passes and drops VERIFIED -> UNVERIFIED
+    active_stale = [True, True, True, True, True, False, False, False, False, True, True, True, True, True]
+    scores_stale: list[float | None] = [
+        1.0, 1.0, 1.0, 1.0, 1.0, None, None, None, None, 1.0, 1.0, 1.0, 1.0, 1.0
+    ]
+    tr_stale = sliding_status(active_stale, scores_stale, rule, stale_inactive_limit=3)
+    assert tr_stale[4]["status"] == "VERIFIED"
+    assert tr_stale[6]["status"] == "VERIFIED"  # 2 consecutive inactive -> still held
+    assert tr_stale[7]["status"] == "UNVERIFIED"  # 3rd consecutive inactive -> stale timeout
+    assert tr_stale[7]["recent_pass_count"] == 0
+    assert tr_stale[7]["recent_window_count"] == 0
+    assert tr_stale[8]["status"] == "UNVERIFIED"
+    # Fresh active speech re-warms and restores VERIFIED after N=5 active windows
+    assert tr_stale[12]["status"] == "UNVERIFIED"
+    assert tr_stale[13]["status"] == "VERIFIED"
+
+    assert mutual_state("WARMING_UP", "VERIFIED") == "WARMING_UP"
+    assert mutual_state("VERIFIED", "WARMING_UP") == "WARMING_UP"
+    assert mutual_state("VERIFIED", "VERIFIED") == "DOUBLE_APPROVED"
+    assert mutual_state("VERIFIED", "REJECTED") == "B_REJECTED"
+    assert mutual_state("VERIFIED", "UNVERIFIED") == "B_REJECTED"
+    assert mutual_state("REJECTED", "VERIFIED") == "A_REJECTED"
+    assert mutual_state("UNVERIFIED", "VERIFIED") == "A_REJECTED"
+    assert mutual_state("REJECTED", "REJECTED") == "BOTH_FAILED"
+
+
+def test_hijack_detection_delay_is_at_least_one_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mid-call hijack latency uses 1-indexed window completion time (>= 1.0 s)."""
+    cfg = load_config()
+    xa = _synthetic_voiced_speech(seconds=22.0, fs=cfg.fs, f0=125.0, seed=101)
+    xb = _synthetic_voiced_speech(seconds=22.0, fs=cfg.fs, f0=185.0, seed=202)
+    rec_a = SideRecord(
+        side_id="syn_a", speaker_id="A", split="test", utterances=(), duration_s=22.0, fs=cfg.fs
+    )
+    rec_b = SideRecord(
+        side_id="syn_b", speaker_id="B", split="test", utterances=(), duration_s=22.0, fs=cfg.fs
+    )
+    pair = CallPair(pair_id="syn_pair", label="Synthetic A <-> B", rec_a=rec_a, rec_b=rec_b)
+
+    def _fake_load(rec: SideRecord, _cfg: object) -> np.ndarray:
+        return xa if rec.side_id == "syn_a" else xb
+
+    monkeypatch.setattr("phase_auth.mutual.load_side_audio", _fake_load)
+
+    # Fit a quick synthetic GMM on genuine vs unmarked features
+    ctx_train = CallContext(key=b"\x44" * 32, n_x=1, n_y=2, start_window=500)
+    marked_a = embed_signal(xa[: 12 * cfg.fs], ctx_train, Direction.A_TO_B, cfg.carrier)
+    f_pos = [
+        f.candidates[1]
+        for f in extract_signal_features(marked_a, ctx_train, Direction.A_TO_B, cfg.carrier, cfg.detector)
+        if f.active
+    ]
+    f_neg = [
+        f.candidates[1]
+        for f in extract_signal_features(
+            xa[: 12 * cfg.fs], ctx_train, Direction.A_TO_B, cfg.carrier, cfg.detector
+        )
+        if f.active
+    ]
+    gmm = GmmDetector(n_components=2, seed=0).fit(np.vstack(f_pos), np.vstack(f_neg))
+    rule = DecisionRule(threshold=0.0, m=4, n=5)
+
+    res = simulate_mutual_call(
+        pair, "clean", MutualScenario.MID_CALL_HIJACK, cfg, gmm, rule, include_timeline=True
+    )
+    delay = res["hijack_detection_delay_s"]
+    assert delay is not None
+    assert delay >= 1
+
+    # Verify exact correspondence with the first post-hijack window in which A stops verifying B
+    first_drop_sec = next(
+        w["second"]
+        for w in res["windows"]
+        if w["second"] >= HIJACK_SECOND and w["a_checks_b"]["status"] != "VERIFIED"
+    )
+    assert res["verified_before_hijack"]
+    assert delay == (first_drop_sec - HIJACK_SECOND) + 1
+
+    # A false rejection of Caller A by Machine B must not count as catching the hijack of Caller B
+    n_ab_calls = 0
+    real_status = sliding_status
+
+    def _b_rejects_a(active, scores, rule_):  # noqa: ANN001, ANN202
+        nonlocal n_ab_calls
+        n_ab_calls += 1
+        out = real_status(active, scores, rule_)
+        for sec, t in enumerate(out):
+            if n_ab_calls == 1:  # first trace is Machine B checking Caller A
+                t["status"] = "REJECTED"
+            else:  # Machine A drops B two windows after the splice window
+                t["status"] = "VERIFIED" if sec < HIJACK_SECOND + 2 else "REJECTED"
+        return out
+
+    monkeypatch.setattr("phase_auth.mutual.sliding_status", _b_rejects_a)
+    res_b = simulate_mutual_call(pair, "clean", MutualScenario.MID_CALL_HIJACK, cfg, gmm, rule)
+    assert res_b["hijack_detection_delay_s"] == 3
+
+
+def test_quality_gate_top_frac_and_config_bounds() -> None:
+    cfg = load_config()
+    x = _synthetic_voiced_speech(seconds=6.0, fs=cfg.fs, seed=33)
+    ctx = CallContext(key=b"\x99" * 32, n_x=4, n_y=5, start_window=400)
+    marked = embed_signal(x, ctx, Direction.A_TO_B, cfg.carrier)
+
+    f_full = extract_signal_features(
+        marked, ctx, Direction.A_TO_B, cfg.carrier, cfg.detector, quality_gate_top_frac=1.0
+    )
+    f_gate = extract_signal_features(
+        marked, ctx, Direction.A_TO_B, cfg.carrier, cfg.detector, quality_gate_top_frac=0.65
+    )
+    f_gate_cfg = extract_signal_features(
+        marked, ctx, Direction.A_TO_B, cfg.carrier, replace(cfg.detector, quality_gate_top_frac=0.65)
+    )
+    f_unm = extract_signal_features(
+        x, ctx, Direction.A_TO_B, cfg.carrier, cfg.detector, quality_gate_top_frac=0.65
+    )
+
+    assert len(f_gate) == len(f_full) == 6
+    assert all(np.allclose(a.candidates, b.candidates) for a, b in zip(f_gate, f_gate_cfg, strict=True))
+    assert all(f.active and np.all(np.isfinite(f.candidates)) for f in f_gate)
+    # Center-offset kurtosis z-score remains clearly higher on marked than unmarked under gating
+    mean_gate = float(np.mean([f.candidates[1, 6] for f in f_gate]))
+    mean_unm = float(np.mean([f.candidates[1, 6] for f in f_unm]))
+    assert mean_gate > mean_unm
+
+    with pytest.raises(ValueError, match="quality_gate_top_frac"):
+        extract_signal_features(
+            marked, ctx, Direction.A_TO_B, cfg.carrier, cfg.detector, quality_gate_top_frac=0.0
+        )
+    with pytest.raises(ValueError, match="quality_gate_top_frac"):
+        extract_signal_features(
+            marked, ctx, Direction.A_TO_B, cfg.carrier, cfg.detector, quality_gate_top_frac=1.2
+        )
+
+    # Config bounds validation
+    with pytest.raises(ValueError, match="f_low_hz"):
+        replace(cfg.carrier, f_low_hz=3500.0, f_high_hz=3200.0)
+    with pytest.raises(ValueError, match="hop_s"):
+        replace(cfg.detector, hop_s=0.05, frame_s=0.032)
+    with pytest.raises(ValueError, match="gmm_components"):
+        replace(cfg.detector, gmm_components=0)
+    with pytest.raises(ValueError, match="min_voiced_fraction"):
+        replace(cfg.detector, min_voiced_fraction=1.5)
+    with pytest.raises(ValueError, match="quality_gate_top_frac"):
+        replace(cfg.detector, quality_gate_top_frac=0.0)
