@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsp::{
     AttackScenario, CallContext, ChannelPreset, DEFAULT_N_X, DEFAULT_N_Y, DEFAULT_SECRET_KEY,
-    DEFAULT_START_WINDOW, Direction, KeyedRng, SAMPLE_RATE, WINDOW_SAMPLES, apply_channel,
-    blauert_threshold_ms, embed_signal, fft_in_place, fit_duration, hann_window, key_fingerprint,
-    parse_wav_mono_16k, synthesize_caller_b_tx, synthesize_speech, verify_stream_windows,
-    window_filter,
+    DEFAULT_START_WINDOW, Direction, KeyedRng, MAX_WAV_BASE64_LEN, MAX_WAV_BYTES, SAMPLE_RATE,
+    WINDOW_SAMPLES, apply_channel, blauert_threshold_ms, embed_signal, fft_in_place, fit_duration,
+    hann_window, key_fingerprint, parse_wav_mono_16k, synthesize_caller_b_tx, synthesize_speech,
+    verify_stream_windows, window_filter,
 };
 
 pub const DEFAULT_THRESHOLD: f64 = 0.9487;
@@ -590,15 +590,31 @@ pub fn verify_wav_file(req: &VerifyWavRequest) -> Result<SimulationResult, Strin
         return Err("Mark strength must be between 0.2 and 2.5".to_string());
     }
 
+    let encoded = req.wav_base64.trim();
+    if encoded.len() > MAX_WAV_BASE64_LEN {
+        return Err(format!(
+            "WAV upload exceeds maximum allowed size ({} MiB)",
+            MAX_WAV_BYTES / (1024 * 1024)
+        ));
+    }
+
     let raw_bytes = BASE64_STANDARD
-        .decode(req.wav_base64.trim())
+        .decode(encoded)
         .map_err(|e| format!("Failed to decode WAV payload: {e}"))?;
+    if raw_bytes.len() > MAX_WAV_BYTES {
+        return Err(format!(
+            "WAV upload exceeds maximum allowed size ({} MiB)",
+            MAX_WAV_BYTES / (1024 * 1024)
+        ));
+    }
     let (wav_16k, orig_sr) = parse_wav_mono_16k(&raw_bytes)?;
 
-    // Ensure at least `max(quorum_n + 2, 8)` seconds and cap at 20 seconds for responsive UI
+    // Ensure at least `max(quorum_n + 3, 8)` seconds and cap at `max(20, min_secs)` so
+    // valid quorum_n up to 20 never violates clamp bounds.
     let natural_secs = wav_16k.len() / SAMPLE_RATE;
     let min_secs = (rule.n + 3).max(8);
-    let dur_s = natural_secs.clamp(min_secs, 20);
+    let max_secs = 20usize.max(min_secs);
+    let dur_s = natural_secs.clamp(min_secs, max_secs);
     let target_samples = dur_s * SAMPLE_RATE;
 
     // Uploaded WAV drives Caller B (the side under verification / attack);

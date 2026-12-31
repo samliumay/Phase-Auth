@@ -39,6 +39,14 @@ pub const DEFAULT_N_X: u64 = 42;
 pub const DEFAULT_N_Y: u64 = 77;
 pub const DEFAULT_START_WINDOW: i64 = 1_500_000;
 
+pub const MAX_WAV_BYTES: usize = 16 * 1024 * 1024; // 16 MiB raw WAV cap
+pub const MAX_WAV_BASE64_LEN: usize = MAX_WAV_BYTES.div_ceil(3) * 4 + 4;
+pub const MIN_WAV_SAMPLE_RATE: u32 = 4_000;
+pub const MAX_WAV_SAMPLE_RATE: u32 = 192_000;
+pub const MAX_WAV_CHANNELS: usize = 8;
+pub const MAX_WAV_DURATION_S: usize = 60;
+pub const MAX_RESAMPLED_SAMPLES: usize = MAX_WAV_DURATION_S * SAMPLE_RATE;
+
 const BLAUERT_FREQS_HZ: [f64; 5] = [500.0, 1000.0, 2000.0, 4000.0, 8000.0];
 const BLAUERT_MS: [f64; 5] = [3.2, 2.1, 0.9, 1.3, 1.9];
 
@@ -651,9 +659,15 @@ fn normalize_peak(x: &mut [f64], target: f64) {
     }
 }
 
-/// Parse a RIFF/WAVE file (PCM 8/16/24-bit or IEEE float 32-bit, mono or stereo),
+/// Parse a RIFF/WAVE file (PCM 8/16/24-bit or IEEE float 32-bit, up to 8 channels),
 /// downmix to mono, resample to 16 kHz, remove DC, and normalize amplitude.
 pub fn parse_wav_mono_16k(bytes: &[u8]) -> Result<(Vec<f64>, u32), String> {
+    if bytes.len() > MAX_WAV_BYTES {
+        return Err(format!(
+            "WAV file exceeds maximum allowed size ({} MiB)",
+            MAX_WAV_BYTES / (1024 * 1024)
+        ));
+    }
     if bytes.len() < 44 {
         return Err("WAV file is too short (minimum 44 bytes)".to_string());
     }
@@ -688,7 +702,7 @@ pub fn parse_wav_mono_16k(bytes: &[u8]) -> Result<(Vec<f64>, u32), String> {
             data_slice = Some(&bytes[body_start..body_end]);
         }
 
-        let padded = chunk_size + (chunk_size & 1);
+        let padded = chunk_size.saturating_add(chunk_size & 1);
         pos = body_start.saturating_add(padded);
     }
 
@@ -698,18 +712,57 @@ pub fn parse_wav_mono_16k(bytes: &[u8]) -> Result<(Vec<f64>, u32), String> {
     let bps = bits_per_sample.ok_or_else(|| "WAV missing bit depth".to_string())?;
     let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
 
-    if ch == 0 || sr == 0 {
-        return Err("Invalid WAV channel count or sample rate".to_string());
+    if ch == 0 || ch > MAX_WAV_CHANNELS {
+        return Err(format!(
+            "Unsupported WAV channel count: {ch} (expected 1..={MAX_WAV_CHANNELS})"
+        ));
+    }
+    if !(MIN_WAV_SAMPLE_RATE..=MAX_WAV_SAMPLE_RATE).contains(&sr) {
+        return Err(format!(
+            "Unsupported WAV sample rate: {sr} Hz (expected {MIN_WAV_SAMPLE_RATE}..={MAX_WAV_SAMPLE_RATE} Hz)"
+        ));
     }
 
-    let bytes_per_sample = (bps / 8) as usize;
-    if bytes_per_sample == 0 {
-        return Err(format!("Unsupported WAV bit depth: {bps}"));
-    }
-    let frame_stride = ch * bytes_per_sample;
+    // Validate encoding before computing frame counts or allocating sample buffers.
+    let bytes_per_sample: usize = match (fmt, bps) {
+        (1, 8) => 1,
+        (1, 16) => 2,
+        (1, 24) => 3,
+        (3, 32) => 4,
+        _ => {
+            return Err(format!(
+                "Unsupported WAV encoding (format={fmt}, bits={bps}); expected PCM 8/16/24-bit or Float32"
+            ));
+        }
+    };
+
+    let frame_stride = ch
+        .checked_mul(bytes_per_sample)
+        .ok_or_else(|| "WAV frame stride overflow".to_string())?;
     let n_frames = data.len() / frame_stride;
     if n_frames == 0 {
         return Err("WAV file contains no audio samples".to_string());
+    }
+
+    let max_input_frames = MAX_WAV_DURATION_S
+        .checked_mul(sr as usize)
+        .ok_or_else(|| "WAV duration limit overflow".to_string())?;
+    if n_frames > max_input_frames {
+        return Err(format!(
+            "WAV audio exceeds maximum duration ({MAX_WAV_DURATION_S} s)"
+        ));
+    }
+
+    let target_len_u64 = (n_frames as u64)
+        .checked_mul(SAMPLE_RATE as u64)
+        .ok_or_else(|| "WAV resampled length overflow".to_string())?
+        / (sr as u64);
+    let target_len = usize::try_from(target_len_u64.max(1))
+        .map_err(|_| "WAV resampled length exceeds platform limits".to_string())?;
+    if target_len > MAX_RESAMPLED_SAMPLES {
+        return Err(format!(
+            "WAV audio exceeds maximum resampled length ({MAX_WAV_DURATION_S} s)"
+        ));
     }
 
     let mut mono = Vec::with_capacity(n_frames);
@@ -735,11 +788,7 @@ pub fn parse_wav_mono_16k(bytes: &[u8]) -> Result<(Vec<f64>, u32), String> {
                     ]) as f64;
                     if f.is_finite() { f } else { 0.0 }
                 }
-                _ => {
-                    return Err(format!(
-                        "Unsupported WAV encoding (format={fmt}, bits={bps}); expected PCM 8/16/24-bit or Float32"
-                    ));
-                }
+                _ => unreachable!("encoding validated before sample loop"),
             };
             acc += sample;
         }
@@ -749,8 +798,6 @@ pub fn parse_wav_mono_16k(bytes: &[u8]) -> Result<(Vec<f64>, u32), String> {
     let mut resampled = if sr as usize == SAMPLE_RATE {
         mono
     } else {
-        let target_len =
-            (((mono.len() as u64) * (SAMPLE_RATE as u64)) / (sr as u64)).max(1) as usize;
         let ratio = (mono.len() as f64) / (target_len as f64);
         let mut out = Vec::with_capacity(target_len);
         for i in 0..target_len {

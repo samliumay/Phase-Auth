@@ -6,9 +6,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use phase_auth_desktop_lib::dsp::{
     AttackScenario, CallContext, ChannelPreset, DEFAULT_N_X, DEFAULT_N_Y, DEFAULT_SECRET_KEY,
-    DEFAULT_START_WINDOW, Direction, F_HIGH_HZ, F_LOW_HZ, MIN_SPACING_HZ, NUM_SECTIONS,
-    SAMPLE_RATE, blauert_threshold_ms, parse_wav_mono_16k, synthesize_speech, window_filter,
-    window_key,
+    DEFAULT_START_WINDOW, Direction, F_HIGH_HZ, F_LOW_HZ, MAX_WAV_BASE64_LEN, MAX_WAV_BYTES,
+    MIN_SPACING_HZ, NUM_SECTIONS, SAMPLE_RATE, blauert_threshold_ms, parse_wav_mono_16k,
+    synthesize_speech, window_filter, window_key,
 };
 use phase_auth_desktop_lib::verifier::{
     DEFAULT_QUORUM_M, DEFAULT_QUORUM_N, DEFAULT_STRENGTH, DEFAULT_THRESHOLD, DecisionRule,
@@ -302,6 +302,114 @@ fn wav_parser_and_verify_wav_file_roundtrip() {
     })
     .expect("WAV attack verification succeeds");
     assert!(!atk_res.verified, "Wrong-key WAV call must be REJECTED");
+}
+
+#[test]
+fn wav_parser_rejects_crafted_sample_rates_channels_encodings_and_chunk_sizes() {
+    // Helper to build a minimal custom WAV header with controlled fields
+    let make_wav = |fmt: u16,
+                    ch: u16,
+                    sr: u32,
+                    bps: u16,
+                    data_len: usize,
+                    chunk_size_override: Option<u32>| {
+        let data_sz = chunk_size_override.unwrap_or(data_len as u32);
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32.saturating_add(data_sz)).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&fmt.to_le_bytes());
+        out.extend_from_slice(&ch.to_le_bytes());
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&bps.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_sz.to_le_bytes());
+        out.resize(44 + data_len, 0u8);
+        out
+    };
+
+    // Crafted tiny sample rate (e.g. 1 Hz) would previously trigger a huge allocation on resample
+    for bad_sr in [0u32, 1, 3_999, 192_001, u32::MAX] {
+        let wav = make_wav(1, 1, bad_sr, 16, 4_000, None);
+        assert!(
+            parse_wav_mono_16k(&wav).is_err(),
+            "sample rate {bad_sr} Hz must be rejected"
+        );
+    }
+
+    // Channel bounds (1..=8)
+    for bad_ch in [0u16, 9, 64] {
+        let wav = make_wav(1, bad_ch, 16_000, 16, 4_000, None);
+        assert!(
+            parse_wav_mono_16k(&wav).is_err(),
+            "channel count {bad_ch} must be rejected"
+        );
+    }
+
+    // Unsupported encoding rejected before allocating sample vector
+    let bad_enc = make_wav(2, 1, 16_000, 16, 32_000, None);
+    assert!(parse_wav_mono_16k(&bad_enc).is_err());
+
+    // Crafted chunk size u32::MAX must not panic on padding/offset arithmetic
+    let huge_chunk = make_wav(1, 1, 16_000, 16, 64, Some(u32::MAX));
+    assert!(parse_wav_mono_16k(&huge_chunk).is_err());
+
+    // Duration exceeding 60 s at 4 kHz (61 * 4000 * 1 byte = 244 KB < 16 MiB) must be rejected
+    let too_long = make_wav(1, 1, 4_000, 8, 61 * 4_000, None);
+    assert!(parse_wav_mono_16k(&too_long).is_err());
+}
+
+#[test]
+fn wav_rejects_oversized_upload_before_decoding() {
+    let oversized_b64 = "A".repeat(MAX_WAV_BASE64_LEN + 16);
+    let err = verify_wav_file(&VerifyWavRequest {
+        wav_base64: oversized_b64,
+        file_name: "huge.wav".to_string(),
+        session_key: DEFAULT_SECRET_KEY.to_string(),
+        scenario: AttackScenario::Clean,
+        channel: ChannelPreset::Clean,
+        threshold: DEFAULT_THRESHOLD,
+        quorum_m: DEFAULT_QUORUM_M,
+        quorum_n: DEFAULT_QUORUM_N,
+        strength: DEFAULT_STRENGTH,
+        n_x: DEFAULT_N_X,
+        n_y: DEFAULT_N_Y,
+    })
+    .expect_err("oversized base64 payload must be rejected");
+    assert!(err.contains("maximum allowed size"));
+
+    let oversized_raw = vec![0u8; MAX_WAV_BYTES + 1];
+    assert!(parse_wav_mono_16k(&oversized_raw).is_err());
+}
+
+#[test]
+fn verify_wav_file_handles_high_quorum_n_without_panic() {
+    let speech = synthesize_speech(4, 175.0, "phase-auth|wav-high-quorum");
+    let wav_bytes = encode_pcm16_wav(&speech, SAMPLE_RATE as u32);
+    let b64 = BASE64_STANDARD.encode(&wav_bytes);
+
+    for (m, n) in [(14usize, 18usize), (16usize, 20usize)] {
+        let res = verify_wav_file(&VerifyWavRequest {
+            wav_base64: b64.clone(),
+            file_name: "short.wav".to_string(),
+            session_key: DEFAULT_SECRET_KEY.to_string(),
+            scenario: AttackScenario::Clean,
+            channel: ChannelPreset::Clean,
+            threshold: DEFAULT_THRESHOLD,
+            quorum_m: m,
+            quorum_n: n,
+            strength: DEFAULT_STRENGTH,
+            n_x: DEFAULT_N_X,
+            n_y: DEFAULT_N_Y,
+        })
+        .expect("high quorum_n (18..=20) must succeed without panicking");
+        assert_eq!(res.windows.len(), n + 3);
+        assert!(res.verified, "Clean call with quorum {m}/{n} should verify");
+    }
 }
 
 fn encode_pcm16_wav(samples: &[f64], sample_rate: u32) -> Vec<u8> {

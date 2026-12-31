@@ -6,6 +6,7 @@
 
   const tauri = window.__TAURI_INTERNALS__;
   const $ = (id) => document.getElementById(id);
+  const MAX_WAV_BYTES = 16 * 1024 * 1024; // 16 MiB cap matching Rust verifier
 
   const state = {
     defaults: null,
@@ -650,6 +651,14 @@
         $('wavBtn').disabled = true;
         return;
       }
+      if (file.size > MAX_WAV_BYTES) {
+        state.selectedWav = null;
+        $('wavBtn').disabled = true;
+        $('wavInput').value = '';
+        showError('Selected WAV file exceeds the 16 MiB upload limit.');
+        return;
+      }
+      showError(null);
       const reader = new FileReader();
       reader.onload = () => {
         const buf = new Uint8Array(reader.result);
