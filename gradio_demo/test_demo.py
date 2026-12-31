@@ -8,18 +8,16 @@ import time
 import urllib.request
 from pathlib import Path
 
-import numpy as np
-import pytest
-import soundfile as sf
-
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from scipy import signal
-
 import app
 import call_player
 import engine
 import live_call
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from scipy import signal
 
 
 @pytest.fixture(scope="module")

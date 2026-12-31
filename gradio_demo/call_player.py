@@ -11,10 +11,9 @@ import io
 import json
 from typing import Any
 
+import engine as E
 import numpy as np
 import soundfile as sf
-
-import engine as E
 
 # What happens in each scenario, as Caller A would be told it.
 STORIES: dict[str, str] = {

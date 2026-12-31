@@ -320,31 +320,38 @@ def _subband_sos_bank(fs: int) -> list[np.ndarray]:
     return [signal.butter(2, [lo / nyq, hi / nyq], btype="band", output="sos") for lo, hi in SUBBANDS_HZ]
 
 
+@dataclass(frozen=True)
+class _WindowBaseline:
+    """Precomputed residual and baseline metrics shared across candidate and decoy filters."""
+
+    e: np.ndarray
+    active_fidx: np.ndarray
+    frame_len: int
+    band_freqs: np.ndarray
+    band_mask: np.ndarray
+    gd_profile: np.ndarray
+    base_pc: float
+    base_lk: np.ndarray
+    base_lc: np.ndarray
+    base_sub_lk: list[np.ndarray]
+    sub_sos: list[np.ndarray]
+
+
 def _eval_filter_stats(
-    e: np.ndarray,
-    active_fidx: np.ndarray,
-    frame_len: int,
-    band_freqs: np.ndarray,
-    band_mask: np.ndarray,
-    gd_profile: np.ndarray,
-    base_pc: float,
-    base_lk: np.ndarray,
-    base_lc: np.ndarray,
-    base_sub_lk: list[np.ndarray],
-    sub_sos: list[np.ndarray],
+    base: _WindowBaseline,
     flt: AllPassFilter,
 ) -> tuple[float, float, float, float, list[float]]:
     """Compute raw `(gd_corr, dpc, dk, dcrest, [sub_dk...])` for one candidate or decoy filter."""
-    gd_c = _pearson_corr(gd_profile, flt.group_delay_samples(band_freqs))
-    e_inv = flt.apply_inverse(e)
-    dpc = _stft_phase_coherence(e_inv, active_fidx, frame_len, band_mask) - base_pc
-    lk, lc = _frame_log_kurtosis_and_crest(e_inv, active_fidx)
-    dk = float(np.mean(lk - base_lk))
-    dc = float(np.mean(lc - base_lc))
+    gd_c = _pearson_corr(base.gd_profile, flt.group_delay_samples(base.band_freqs))
+    e_inv = flt.apply_inverse(base.e)
+    dpc = _stft_phase_coherence(e_inv, base.active_fidx, base.frame_len, base.band_mask) - base.base_pc
+    lk, lc = _frame_log_kurtosis_and_crest(e_inv, base.active_fidx)
+    dk = float(np.mean(lk - base.base_lk))
+    dc = float(np.mean(lc - base.base_lc))
     sub_dks = []
-    for sos, b_lk in zip(sub_sos, base_sub_lk, strict=True):
+    for sos, b_lk in zip(base.sub_sos, base.base_sub_lk, strict=True):
         sb = signal.sosfilt(sos, e_inv)
-        s_lk, _ = _frame_log_kurtosis_and_crest(sb, active_fidx)
+        s_lk, _ = _frame_log_kurtosis_and_crest(sb, base.active_fidx)
         sub_dks.append(float(np.mean(s_lk - b_lk)))
     return gd_c, dpc, dk, dc, sub_dks
 
@@ -448,25 +455,23 @@ def extract_signal_features(
             _frame_log_kurtosis_and_crest(signal.sosfilt(sos, e), active_fidx)[0] for sos in sub_sos
         ]
 
+        base = _WindowBaseline(
+            e=e,
+            active_fidx=active_fidx,
+            frame_len=frame_len,
+            band_freqs=band_freqs,
+            band_mask=band_mask,
+            gd_profile=gd_profile,
+            base_pc=base_pc,
+            base_lk=base_lk,
+            base_lc=base_lc,
+            base_sub_lk=base_sub_lk,
+            sub_sos=sub_sos,
+        )
+
         # Evaluate window w's D public decoys once and share across w-tol..w+tol
         decoys = decoy_filters(w, det_cfg.decoys, carrier_cfg, strength=strength)
-        d_stats = [
-            _eval_filter_stats(
-                e,
-                active_fidx,
-                frame_len,
-                band_freqs,
-                band_mask,
-                gd_profile,
-                base_pc,
-                base_lk,
-                base_lc,
-                base_sub_lk,
-                sub_sos,
-                d,
-            )
-            for d in decoys
-        ]
+        d_stats = [_eval_filter_stats(base, d) for d in decoys]
         d_gd = np.array([s[0] for s in d_stats], dtype=np.float64)
         d_dpc = np.array([s[1] for s in d_stats], dtype=np.float64)
         d_dk = np.array([s[2] for s in d_stats], dtype=np.float64)
@@ -476,20 +481,7 @@ def extract_signal_features(
         cand_rows = []
         for delta in offsets:
             target = window_filter(ctx, direction, w + delta, carrier_cfg, strength=strength)
-            t_gd, t_dpc, t_dk, t_dc, t_sub = _eval_filter_stats(
-                e,
-                active_fidx,
-                frame_len,
-                band_freqs,
-                band_mask,
-                gd_profile,
-                base_pc,
-                base_lk,
-                base_lc,
-                base_sub_lk,
-                sub_sos,
-                target,
-            )
+            t_gd, t_dpc, t_dk, t_dc, t_sub = _eval_filter_stats(base, target)
             gd_z, _ = _zscore_and_margin(t_gd, d_gd)
             dpc_z, dpc_margin = _zscore_and_margin(t_dpc, d_dpc)
             dk_z, dk_margin = _zscore_and_margin(t_dk, d_dk)

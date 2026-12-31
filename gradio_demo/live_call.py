@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import engine as E
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, HTTPException, Request
@@ -32,7 +33,6 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from scipy import signal
 from starlette.routing import Route
 
-import engine as E
 from phase_auth.carrier import window_filter
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -166,6 +166,10 @@ class LiveCall:
         self.watch: dict[str, Any] | None = None
         self.pool = ThreadPoolExecutor(1)                    # the other caller is prepared in parallel
         self._make_other(0)
+
+    def close(self) -> None:
+        """Release the background worker thread used to prepare the other caller's audio."""
+        self.pool.shutdown(wait=False)
 
     # -- marking -------------------------------------------------------------------------------
     def _ctx(self, key: bytes, w: int) -> E.CallContext:
@@ -382,15 +386,18 @@ def check_microphone(raw: np.ndarray, sr: int, channel: str) -> dict[str, Any]:
     noise = float(np.percentile(levels, 10))
     snr = 20 * np.log10(max(float(np.percentile(levels, 90)), 1e-7) / max(noise, 1e-7))
     probe = LiveCall(sr, channel, "check", "check", st.speaker_labels[0], noise, seed=0)
-    for i in range(len(raw) // sr):
-        probe.k = i
-        mic, speech = probe._next_mic_second(raw[i * sr : (i + 1) * sr])
-        two = np.concatenate([probe.mic_prev, mic])
-        probe.mic_prev = mic
-        if speech:
-            tx = E.embed_signal(two, probe._ctx(probe.key_you, i - 1), E.Direction.A_TO_B, probe.cfg.carrier)
-            hit = probe._score(probe._through_channel(tx, probe.rng), probe.key_you, E.Direction.A_TO_B, i)
-            probe.you.add(*hit)
+    try:
+        for i in range(len(raw) // sr):
+            probe.k = i
+            mic, speech = probe._next_mic_second(raw[i * sr : (i + 1) * sr])
+            two = np.concatenate([probe.mic_prev, mic])
+            probe.mic_prev = mic
+            if speech:
+                tx = E.embed_signal(two, probe._ctx(probe.key_you, i - 1), E.Direction.A_TO_B, probe.cfg.carrier)
+                hit = probe._score(probe._through_channel(tx, probe.rng), probe.key_you, E.Direction.A_TO_B, i)
+                probe.you.add(*hit)
+    finally:
+        probe.close()
     scores = [s for s in probe.you.scores if s is not None]
     spoken = [s > MEAN_ON for s in scores]
     mean = float(np.mean(np.clip(scores, -SCORE_LIMIT, SCORE_LIMIT))) if scores else 0.0
@@ -493,15 +500,20 @@ def add_live_routes(app: FastAPI) -> None:
             info = {k: o.get(k) for k in ("sr", "channel", "voice", "noise_rms", "recorded_you", "mic")}
             _RECORDERS[sid] = Recorder(call, info)
             while len(_SESSIONS) > MAX_SESSIONS:
-                old, _ = _SESSIONS.popitem(last=False)
-                _RECORDERS.pop(old).close()
+                old, old_call = _SESSIONS.popitem(last=False)
+                old_call.close()
+                old_rec = _RECORDERS.pop(old, None)
+                if old_rec is not None:
+                    old_rec.close()
             return {"sid": sid, "pcm": _pcm(call.other_audio(0))}
 
         return await guarded(request, work)
 
     async def block(request: Request) -> Any:
         async def work() -> dict[str, Any]:
+            sid = request.query_params.get("sid", "")
             call = _session(request)
+            recorder = _RECORDERS.get(sid)
             raw = None if call.recorded is not None else (await _floats(request, 1))[0]
 
             def run() -> dict[str, Any]:
@@ -510,7 +522,8 @@ def add_live_routes(app: FastAPI) -> None:
                         raise ValueError("the call reached its longest length")
                     heard = call.other_audio(call.k)
                     res = call.step(raw)
-                    _RECORDERS[request.query_params["sid"]].add(raw, heard, res)
+                    if recorder is not None:
+                        recorder.add(raw, heard, res)
                     return res | {"pcm": _pcm(call.other_audio(call.k))}
 
             return await run_in_threadpool(run)

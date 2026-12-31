@@ -24,8 +24,8 @@ import soundfile as sf
 from scipy import signal
 
 matplotlib.use("Agg")
-from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
 from matplotlib import font_manager  # noqa: E402
+from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
 from phase_auth.attacks import AttackKind, generate_attack  # noqa: E402
@@ -444,8 +444,6 @@ def _build_timeline_figure(
     act_ba: list[bool],
     mutual_states: list[str],
     rule: DecisionRule,
-    channel_label: str,
-    scenario: str,
     hijack_sec: int | None,
     caught_sec: int | None,
 ) -> Figure:
@@ -793,6 +791,30 @@ def _build_key_telemetry_md(
     return "\n".join(lines)
 
 
+def _extract_window_scores(
+    rx: np.ndarray,
+    ctx: CallContext,
+    direction: Direction,
+    cfg: Config,
+    detector: GmmDetector,
+    strength: float,
+    quality_gate_top_frac: float,
+) -> tuple[list[bool], list[float | None]]:
+    """Extract per-window VAD flags and dual-GMM scores for one received audio stream."""
+    feats = extract_signal_features(
+        rx,
+        ctx,
+        direction,
+        cfg.carrier,
+        cfg.detector,
+        strength=strength,
+        quality_gate_top_frac=quality_gate_top_frac,
+    )
+    active = [f.active for f in feats]
+    scores = [detector.score_window(f.candidates) if f.active else None for f in feats]
+    return active, scores
+
+
 def run_mutual_call_demo(
     caller_a_choice: str,
     caller_b_choice: str,
@@ -865,18 +887,18 @@ def run_mutual_call_demo(
 
     # Blind verification on both endpoints using the expected shared session context ctx_a
     q_top = 0.65 if use_quality_gate else 1.0
-    feats_a_to_b = extract_signal_features(
-        rx_at_b, ctx_a, Direction.A_TO_B, cfg.carrier, cfg.detector, strength=strength_val, quality_gate_top_frac=q_top
+    act_ab_all, sc_ab_all = _extract_window_scores(
+        rx_at_b, ctx_a, Direction.A_TO_B, cfg, detector, strength_val, q_top
     )
-    feats_b_to_a = extract_signal_features(
-        rx_at_a, ctx_a, Direction.B_TO_A, cfg.carrier, cfg.detector, strength=strength_val, quality_gate_top_frac=q_top
+    act_ba_all, sc_ba_all = _extract_window_scores(
+        rx_at_a, ctx_a, Direction.B_TO_A, cfg, detector, strength_val, q_top
     )
 
-    n_win = min(len(feats_a_to_b), len(feats_b_to_a))
-    act_ab = [f.active for f in feats_a_to_b[:n_win]]
-    act_ba = [f.active for f in feats_b_to_a[:n_win]]
-    sc_ab = [detector.score_window(f.candidates) if f.active else None for f in feats_a_to_b[:n_win]]
-    sc_ba = [detector.score_window(f.candidates) if f.active else None for f in feats_b_to_a[:n_win]]
+    n_win = min(len(act_ab_all), len(act_ba_all))
+    act_ab = act_ab_all[:n_win]
+    act_ba = act_ba_all[:n_win]
+    sc_ab = sc_ab_all[:n_win]
+    sc_ba = sc_ba_all[:n_win]
 
     tr = _summarize_mutual_trace(n_win, act_ab, act_ba, sc_ab, sc_ba, rule, effective_hijack_sec)
     mutual_states = tr["mutual_states"]
@@ -953,8 +975,6 @@ def run_mutual_call_demo(
         act_ba=act_ba,
         mutual_states=mutual_states,
         rule=rule,
-        channel_label=ch_label,
-        scenario=effective_scenario,
         hijack_sec=effective_hijack_sec,
         caught_sec=caught_sec,
     )
@@ -1116,8 +1136,6 @@ def _render_live_snapshot(
         act_ba=act_ba[:n_win],
         mutual_states=mutual_states,
         rule=rule,
-        channel_label=ch_label,
-        scenario=f"Live Call ({scenario})",
         hijack_sec=hijack_sec if (hijack_sec is not None and n_win > hijack_sec) else None,
         caught_sec=caught_sec,
     )
@@ -1187,11 +1205,9 @@ def init_live_stream_session(
         act_ba_pre: list[bool] = []
     else:
         rx_b_full = apply_channel(tx_b, ch_id, cfg.fs, rng_b, max_delay_s=cfg.max_delay_s)
-        feats_b = extract_signal_features(
-            rx_b_full, ctx_a, Direction.B_TO_A, cfg.carrier, cfg.detector, strength=strength_val, quality_gate_top_frac=q_top
+        act_ba_pre, sc_ba_pre = _extract_window_scores(
+            rx_b_full, ctx_a, Direction.B_TO_A, cfg, detector, strength_val, q_top
         )
-        act_ba_pre = [f.active for f in feats_b]
-        sc_ba_pre = [detector.score_window(f.candidates) if f.active else None for f in feats_b]
 
     session = LiveStreamSession(
         caller_b_choice=caller_b_choice,

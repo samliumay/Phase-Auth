@@ -9,14 +9,14 @@ Or headless for testing:
 from __future__ import annotations
 
 import argparse
+import time
 import webbrowser
 from functools import partial
-import time
 from pathlib import Path
 from typing import Any
 
 import gradio as gr
-
+from call_player import build_player_html
 from engine import (
     AUDIT_HEADERS,
     CHANNEL_CHOICES,
@@ -27,8 +27,8 @@ from engine import (
     SCENARIO_OTHER_CALL,
     SCENARIO_REFLECTION,
     SCENARIO_STALE_3,
-    SCENARIO_WRONG_KEY,
     SCENARIO_UNMARKED,
+    SCENARIO_WRONG_KEY,
     build_realtime_studio_frames,
     finalize_live_stream_session,
     get_demo_state,
@@ -36,8 +36,6 @@ from engine import (
     run_mutual_call_demo,
     step_live_stream_chunk,
 )
-
-from call_player import build_player_html
 from live_call import add_live_routes
 
 APP_TITLE = "Phase-Auth"
