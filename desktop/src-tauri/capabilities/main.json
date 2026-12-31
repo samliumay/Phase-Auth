@@ -1,13 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Allows the local Phase-Auth workbench window to invoke only the four DSP and verification commands.",
+  "description": "Allows the local Phase-Auth workbench window to invoke only the six DSP, Dual-GMM training, and verification commands.",
   "windows": ["main"],
   "platforms": ["linux", "macOS", "windows"],
   "permissions": [
     "allow-get-defaults",
     "allow-run-call-simulation",
     "allow-inspect-filter-response",
-    "allow-verify-wav-file"
+    "allow-verify-wav-file",
+    "allow-train-dual-gmm",
+    "allow-get-model-status"
   ]
 }

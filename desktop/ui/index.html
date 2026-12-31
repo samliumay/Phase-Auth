@@ -81,6 +81,24 @@
 
       <section class="card panel">
         <div class="panel-head">
+          <h2>Dual-GMM Trainer</h2>
+          <span id="gmmStatusBadge" class="badge">Untrained</span>
+        </div>
+        <div class="seg-tabs seg-full" role="tablist" aria-label="Detector Mode">
+          <button type="button" role="tab" id="modeAnalytic" aria-selected="true" data-mode="analytic">Analytic</button>
+          <button type="button" role="tab" id="modeGmm" aria-selected="false" data-mode="gmm" disabled title="Train &amp; calibrate Dual-GMM first">Dual-GMM</button>
+        </div>
+        <div class="three">
+          <label>Train Spk<input id="trainSpeakers" type="number" min="4" max="20" value="6"></label>
+          <label>Dev Spk<input id="devSpeakers" type="number" min="2" max="12" value="4"></label>
+          <label>K Comp<input id="gmmComponents" type="number" min="2" max="16" value="8"></label>
+        </div>
+        <button id="trainGmmBtn" type="button" class="primary run-btn">Train &amp; Calibrate Dual-GMM</button>
+        <div id="gmmMetrics" class="gmm-metrics" hidden></div>
+      </section>
+
+      <section class="card panel">
+        <div class="panel-head">
           <h2>Verify Custom WAV</h2>
           <span class="meta">PCM 8/16/24 · F32</span>
         </div>

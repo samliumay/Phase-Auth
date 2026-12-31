@@ -69,9 +69,20 @@ For the live headset call and call simulator in `gradio_demo/` (isolated `.venv`
 gradio_demo/run_demo.sh
 ```
 
+## Rust engine & CLI
+
+A standalone pure-Rust workspace lives in `rust/` (`rust/crates/phase-auth-core` + `phase-auth-cli`) implementing the keyed all-pass carrier, 12-D LPC-STFT extractor, Dual-GMM EM trainer, 14 channels, and A1-A5 attacks with zero Python dependency. Release profiling (`phase-auth speed`) runs at **12.8 ms/window** (**77.9x real-time**) with **2.7 µs** Dual-GMM LLR inference per window.
+
+```bash
+cd rust && cargo run --release --bin phase-auth -- train      # Fit Dual-GMM + calibrate M-of-N
+cd rust && cargo run --release --bin phase-auth -- benchmark  # 14-channel & 8-attack sweep
+cd rust && cargo run --release --bin phase-auth -- verify --wav clip.wav --embed-first
+cd rust && cargo run --release --bin phase-auth -- speed      # Per-window & GMM latency profile
+```
+
 ## Desktop app
 
-A standalone Rust + Tauri 2 desktop workbench lives in `desktop/` with a pure-Rust keyed all-pass DSP engine, blind LPC-STFT verifier (`M=4/5`, `theta=0.9487`), WAV verification, and interactive phase/score timelines.
+A Tauri 2 desktop workbench in `desktop/` links directly to `phase-auth-core` for in-app Dual-GMM EM training, all 14 channels, A1-A5 attacks + mid-call hijack, WAV verification, and interactive phase/score timelines.
 
 ```bash
 cd desktop && npm install && npm run dev    # Launch desktop app (or `npm run test` / `npm run lint`)
@@ -109,7 +120,8 @@ phase_auth/
     cli.py                 phase-auth CLI (data, validate, run, mutual, report)
   tests/test_phase_auth.py Unit and integration tests
 gradio_demo/               Interactive live-call and call-simulator web demo
-desktop/                   Standalone Rust + Tauri 2 desktop workbench (`src-tauri/`, `ui/`)
+rust/                      Pure-Rust phase-auth-core library and phase-auth-cli workspace
+desktop/                   Tauri 2 desktop workbench linked to phase-auth-core (`src-tauri/`, `ui/`)
 LICENSE                    Apache License 2.0
 ```
 

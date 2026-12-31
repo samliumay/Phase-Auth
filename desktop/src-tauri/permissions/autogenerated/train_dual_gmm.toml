@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-train-dual-gmm"
+description = "Enables the train_dual_gmm command without any pre-configured scope."
+commands.allow = ["train_dual_gmm"]
+
+[[permission]]
+identifier = "deny-train-dual-gmm"
+description = "Denies the train_dual_gmm command without any pre-configured scope."
+commands.deny = ["train_dual_gmm"]

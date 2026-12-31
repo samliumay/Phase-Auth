@@ -1,6 +1,6 @@
 // Phase-Auth Desktop workbench controller.
 // Communicates solely via Tauri 2 IPC (`window.__TAURI_INTERNALS__.invoke`) for the
-// four explicit commands declared in `capabilities/main.json`.
+// six explicit commands declared in `capabilities/main.json`.
 {
   'use strict';
 
@@ -15,6 +15,9 @@
     activeSignalTab: 'phase',
     selectedWav: null, // { name, base64 }
     timelineMeta: null,
+    detectorMode: 'analytic',
+    modelStatus: { trained: false, summary: null },
+    training: false,
   };
 
   // ---------- Theme management ----------
@@ -82,6 +85,76 @@
     badge.textContent = label || (busy ? 'Running DSP…' : 'Ready');
   };
 
+  // ---------- Dual-GMM Trainer state & rendering ----------
+  const applyRuleInputs = (theta, m, n) => {
+    $('threshold').value = Number(theta).toFixed(4);
+    $('quorumM').value = String(m);
+    $('quorumN').value = String(n);
+  };
+
+  const setDetectorMode = (mode) => {
+    if (mode === 'gmm' && !state.modelStatus.trained) return;
+    state.detectorMode = mode === 'gmm' ? 'gmm' : 'analytic';
+    $('modeAnalytic').setAttribute('aria-selected', String(state.detectorMode === 'analytic'));
+    $('modeGmm').setAttribute('aria-selected', String(state.detectorMode === 'gmm'));
+
+    if (state.detectorMode === 'gmm' && state.modelStatus.summary) {
+      const s = state.modelStatus.summary;
+      applyRuleInputs(s.calibrated_theta, s.calibrated_m, s.calibrated_n);
+    } else if (state.detectorMode === 'analytic' && state.defaults) {
+      applyRuleInputs(state.defaults.threshold, state.defaults.quorum_m, state.defaults.quorum_n);
+    }
+  };
+
+  const makeStatTile = (label, value, wide = false) => {
+    const tile = document.createElement('div');
+    tile.className = wide ? 'gmm-stat wide' : 'gmm-stat';
+    const k = document.createElement('span');
+    k.textContent = label;
+    const v = document.createElement('strong');
+    v.textContent = value;
+    tile.append(k, v);
+    return tile;
+  };
+
+  const renderModelStatus = (status) => {
+    state.modelStatus = status || { trained: false, summary: null };
+    const badge = $('gmmStatusBadge');
+    const gmmTab = $('modeGmm');
+    const metrics = $('gmmMetrics');
+
+    if (state.modelStatus.trained && state.modelStatus.summary) {
+      const s = state.modelStatus.summary;
+      badge.className = 'badge ok';
+      badge.textContent = `Trained (K=${s.k_components})`;
+      gmmTab.disabled = false;
+      gmmTab.title = `Dual-GMM (K=${s.k_components}, calibrated ${s.calibrated_m}/${s.calibrated_n} @ θ=${s.calibrated_theta.toFixed(4)})`;
+      $('trainGmmBtn').textContent = 'Retrain Dual-GMM';
+
+      metrics.textContent = '';
+      metrics.append(
+        makeStatTile('Elapsed', `${s.elapsed_ms} ms`),
+        makeStatTile('Dev AUC', s.dev_auc.toFixed(4)),
+        makeStatTile('Dev EER', `${(s.dev_eer * 100).toFixed(2)}%`),
+        makeStatTile('Call FAR / FRR', `${(s.call_far * 100).toFixed(2)}% / ${(s.call_frr * 100).toFixed(2)}%`),
+        makeStatTile('Calibrated M/N & θ', `${s.calibrated_m}/${s.calibrated_n} @ θ = ${s.calibrated_theta.toFixed(4)}`, true),
+        makeStatTile('EM Iters (P / A)', `${s.present_iters} / ${s.absent_iters} · ${s.train_pos_windows}+${s.train_neg_windows}w`, true)
+      );
+      metrics.hidden = false;
+    } else {
+      badge.className = 'badge';
+      badge.textContent = 'Untrained';
+      gmmTab.disabled = true;
+      gmmTab.title = 'Train & calibrate Dual-GMM first';
+      $('trainGmmBtn').textContent = 'Train & Calibrate Dual-GMM';
+      metrics.textContent = '';
+      metrics.hidden = true;
+      if (state.detectorMode === 'gmm') {
+        setDetectorMode('analytic');
+      }
+    }
+  };
+
   // ---------- Read form values ----------
   const readParams = () => ({
     session_key: $('sessionKey').value.trim() || 'phase-auth-shared-secret-2026',
@@ -94,6 +167,7 @@
     strength: Number.parseFloat($('strength').value),
     n_x: Number.parseInt($('counterNx').value, 10) || 0,
     n_y: Number.parseInt($('counterNy').value, 10) || 0,
+    detector_mode: state.detectorMode,
   });
 
   // ---------- Render helpers ----------
@@ -143,7 +217,7 @@
     // Verdict hero
     const hero = $('verdictHero');
     hero.dataset.state = res.verified ? 'verified' : 'rejected';
-    $('verdictBadge').textContent = `${res.scenario_label} · ${res.channel_label}`;
+    $('verdictBadge').textContent = `${res.scenario_label} · ${res.channel_label} · ${res.detector_label}`;
     $('verdictHeadline').textContent = res.headline;
     $('verdictSub').textContent = res.subtitle;
     $('verdictStamp').textContent = res.verdict;
@@ -156,7 +230,7 @@
 
     $('sourceTag').textContent = res.source_label;
     $('timelineMeta').textContent =
-      `Decoy-normalized blind score (D = 8 decoys, w ± 1 tolerance) · θ = ${res.rule.threshold.toFixed(4)}, quorum ${res.rule.m}/${res.rule.n}`;
+      `${res.detector_label} (D = 8 decoys, w ± 1 tolerance) · θ = ${res.rule.threshold.toFixed(4)}, quorum ${res.rule.m}/${res.rule.n}`;
 
     renderFilterInfo(res.filter_window0);
     renderAuditTable(res);
@@ -280,7 +354,7 @@
       ctx.fillText(val.toFixed(1), pad.l - 6, y);
     }
 
-    // Threshold dashed line (theta = 0.9487)
+    // Threshold dashed line
     const yTh = yFor(res.rule.threshold);
     ctx.save();
     ctx.strokeStyle = isDark ? '#f1c26e' : '#8a5300';
@@ -574,6 +648,39 @@
     }
   };
 
+  const trainDualGmm = async () => {
+    if (state.training) return;
+    showError(null);
+    state.training = true;
+    const btn = $('trainGmmBtn');
+    const badge = $('gmmStatusBadge');
+    btn.disabled = true;
+    btn.textContent = 'Training Dual-GMM…';
+    badge.className = 'badge run';
+    badge.textContent = 'Training…';
+
+    const train_speakers = Number.parseInt($('trainSpeakers').value, 10);
+    const dev_speakers = Number.parseInt($('devSpeakers').value, 10);
+    const k_components = Number.parseInt($('gmmComponents').value, 10);
+
+    try {
+      const summary = await invoke('train_dual_gmm', {
+        train_speakers,
+        dev_speakers,
+        k_components,
+      });
+      renderModelStatus({ trained: true, summary });
+      setDetectorMode('gmm');
+      await runSimulation();
+    } catch (e) {
+      showError(String(e));
+      renderModelStatus(state.modelStatus);
+    } finally {
+      state.training = false;
+      btn.disabled = false;
+    }
+  };
+
   const inspectFilter = async () => {
     const p = readParams();
     const baseWin = state.defaults ? state.defaults.start_window : 1500000;
@@ -614,6 +721,7 @@
           strength: p.strength,
           n_x: p.n_x,
           n_y: p.n_y,
+          detector_mode: p.detector_mode,
         },
       });
       renderResult(result);
@@ -631,6 +739,18 @@
     $('simForm').addEventListener('submit', (e) => {
       e.preventDefault();
       runSimulation();
+    });
+
+    $('trainGmmBtn').addEventListener('click', trainDualGmm);
+
+    $('modeAnalytic').addEventListener('click', () => {
+      setDetectorMode('analytic');
+      if (state.lastResult) runSimulation();
+    });
+    $('modeGmm').addEventListener('click', () => {
+      if (!state.modelStatus.trained) return;
+      setDetectorMode('gmm');
+      if (state.lastResult) runSimulation();
     });
 
     $('randKeyBtn').addEventListener('click', () => {
@@ -674,10 +794,10 @@
 
     $('wavBtn').addEventListener('click', runWavVerification);
 
-    for (const btn of document.querySelectorAll('.seg-tabs button')) {
+    for (const btn of document.querySelectorAll('.seg-tabs[role="tablist"] button[data-tab]')) {
       btn.addEventListener('click', () => {
         state.activeSignalTab = btn.dataset.tab;
-        for (const other of document.querySelectorAll('.seg-tabs button')) {
+        for (const other of document.querySelectorAll('.seg-tabs[role="tablist"] button[data-tab]')) {
           other.setAttribute('aria-selected', String(other === btn));
         }
         drawSignalChart();
@@ -725,7 +845,10 @@
     initTheme();
     wireEvents();
     try {
-      const defs = await invoke('get_defaults');
+      const [defs, modelStatus] = await Promise.all([
+        invoke('get_defaults'),
+        invoke('get_model_status'),
+      ]);
       state.defaults = defs;
       $('sessionKey').value = defs.session_key;
       $('counterNx').value = String(defs.n_x);
@@ -747,6 +870,7 @@
       };
       populate($('scenario'), defs.scenarios);
       populate($('channel'), defs.channels);
+      renderModelStatus(modelStatus);
       await runSimulation();
     } catch (e) {
       showError(String(e));
