@@ -407,7 +407,10 @@ pub fn simulate_mutual_call(
         }
         MutualScenario::MidCallHijack => {
             let genuine_b = embed_signal(xb, ctx, Direction::BToA, carrier_cfg, None)?;
-            let cut = (eff_hijack.unwrap_or(dur_s / 2) * carrier_cfg.fs).min(xb.len());
+            let cut = eff_hijack
+                .unwrap_or(dur_s / 2)
+                .saturating_mul(carrier_cfg.window_samples())
+                .min(xb.len());
             let mut out = genuine_b.clone();
             out[cut..].copy_from_slice(&xb[cut..]);
             let xf = carrier_cfg

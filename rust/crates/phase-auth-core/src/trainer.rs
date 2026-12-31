@@ -12,8 +12,8 @@ use crate::attacks::generate_attack;
 use crate::channels::{ChannelMode, apply_channel};
 use crate::config::{
     ALL_ATTACKS, ATTACK_EVAL_CHANNELS, AttackConfig, AttackKind, CarrierConfig, ChannelKind,
-    DEFAULT_MAX_DELAY_S, DEFAULT_SEED, DetectorConfig, GMM_ABSENT_ATTACKS, MOfNRule, TEST_CHANNELS,
-    TRAIN_CHANNELS,
+    DEFAULT_MAX_DELAY_S, DEFAULT_SEED, DetectorConfig, GMM_ABSENT_ATTACKS, MAX_SYNTH_DURATION_S,
+    MOfNRule, TEST_CHANNELS, TRAIN_CHANNELS,
 };
 use crate::dsp::{embed_signal, fit_duration, synthesize_speaker_speech};
 use crate::features::{FEATURE_DIM, FEATURE_NAMES, extract_signal_features};
@@ -100,6 +100,10 @@ pub struct DevMetrics {
 pub struct TrainedBundle {
     pub version: String,
     pub seed: u64,
+    #[serde(default)]
+    pub train_speakers: usize,
+    #[serde(default)]
+    pub dev_speakers: usize,
     pub carrier: CarrierConfig,
     pub detector: DetectorConfig,
     pub train_channels: Vec<ChannelKind>,
@@ -216,10 +220,11 @@ fn collect_wav_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 type SideWindowCandidates = Vec<Vec<[f64; FEATURE_DIM]>>;
 
-struct CorpusSplits {
+struct TrainDevSplits {
     train: Vec<AudioSide>,
     dev: Vec<AudioSide>,
-    test: Vec<AudioSide>,
+    train_speakers: usize,
+    dev_speakers: usize,
 }
 
 struct ExtractParams<'a> {
@@ -231,11 +236,150 @@ struct ExtractParams<'a> {
     seed: u64,
 }
 
-fn build_corpus_splits(
+fn synth_split_sides(
+    prefix: &str,
+    spk_offset: usize,
+    n_spk: usize,
+    sides_per_speaker: usize,
+    side_seconds: usize,
+    fs: usize,
+    seed: u64,
+) -> Result<Vec<AudioSide>, String> {
+    if !(2..=MAX_SYNTH_DURATION_S).contains(&side_seconds) {
+        return Err(format!(
+            "side_seconds ({side_seconds}) must lie in 2..={MAX_SYNTH_DURATION_S}"
+        ));
+    }
+    let _total_samples = side_seconds
+        .checked_mul(fs)
+        .ok_or_else(|| "side_seconds * fs overflow".to_string())?;
+    let total_sides = n_spk
+        .checked_mul(sides_per_speaker)
+        .ok_or_else(|| "speaker count * sides_per_speaker overflow".to_string())?;
+    let _end_spk = spk_offset
+        .checked_add(n_spk)
+        .ok_or_else(|| "speaker offset overflow".to_string())?;
+
+    let mut specs = Vec::with_capacity(total_sides);
+    for s in 0..n_spk {
+        for side in 0..sides_per_speaker {
+            specs.push((spk_offset + s, side));
+        }
+    }
+    Ok(specs
+        .into_par_iter()
+        .map(|(spk_id, side_idx)| AudioSide {
+            side_id: format!("{prefix}_spk{spk_id:03}_side{side_idx}"),
+            samples: synthesize_speaker_speech(side_seconds, fs, spk_id, side_idx, seed),
+        })
+        .collect())
+}
+
+fn load_wav_dir_sides(
+    dir: &Path,
+    side_seconds: usize,
+    carrier: &CarrierConfig,
+) -> Result<Vec<AudioSide>, String> {
+    if !(2..=MAX_SYNTH_DURATION_S).contains(&side_seconds) {
+        return Err(format!(
+            "WavDirectory side_seconds ({side_seconds}) must lie in 2..={MAX_SYNTH_DURATION_S}"
+        ));
+    }
+    let target_samples = side_seconds
+        .checked_mul(carrier.fs)
+        .ok_or_else(|| "WavDirectory side_seconds * fs overflow".to_string())?;
+    let mut paths = Vec::new();
+    collect_wav_paths(dir, &mut paths)?;
+    paths.sort();
+    if paths.len() < 3 {
+        return Err(format!(
+            "WAV directory '{}' needs at least 3 .wav files for train/dev/test splits (found {})",
+            dir.display(),
+            paths.len()
+        ));
+    }
+    let xf = carrier.crossfade_samples();
+    paths
+        .par_iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            let (wav, _) = read_wav_mono_16k(path)?;
+            let fitted = fit_duration(&wav, target_samples, xf);
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+            Ok(AudioSide {
+                side_id: format!("wav_{idx:04}_{stem}"),
+                samples: fitted,
+            })
+        })
+        .collect()
+}
+
+fn build_train_dev_splits(
     source: &CorpusSource,
     carrier: &CarrierConfig,
     seed: u64,
-) -> Result<CorpusSplits, String> {
+) -> Result<TrainDevSplits, String> {
+    match source {
+        CorpusSource::Synthetic {
+            train_speakers,
+            dev_speakers,
+            test_speakers: _,
+            sides_per_speaker,
+            side_seconds,
+        } => {
+            if *train_speakers == 0 || *dev_speakers == 0 || *sides_per_speaker == 0 {
+                return Err(
+                    "Synthetic corpus requires train_speakers >= 1, dev_speakers >= 1, sides_per_speaker >= 1"
+                        .to_string(),
+                );
+            }
+            let train = synth_split_sides(
+                "train",
+                0,
+                *train_speakers,
+                *sides_per_speaker,
+                *side_seconds,
+                carrier.fs,
+                seed,
+            )?;
+            let dev = synth_split_sides(
+                "dev",
+                *train_speakers,
+                *dev_speakers,
+                *sides_per_speaker,
+                *side_seconds,
+                carrier.fs,
+                seed,
+            )?;
+            Ok(TrainDevSplits {
+                train,
+                dev,
+                train_speakers: *train_speakers,
+                dev_speakers: *dev_speakers,
+            })
+        }
+        CorpusSource::WavDirectory { dir, side_seconds } => {
+            let all = load_wav_dir_sides(dir, *side_seconds, carrier)?;
+            let n = all.len();
+            let n_train = (n / 2).max(1);
+            let n_dev = ((n - n_train) / 2).max(1);
+            let train = all[..n_train].to_vec();
+            let dev = all[n_train..(n_train + n_dev).min(n)].to_vec();
+            Ok(TrainDevSplits {
+                train_speakers: train.len(),
+                dev_speakers: dev.len(),
+                train,
+                dev,
+            })
+        }
+    }
+}
+
+fn build_test_split(
+    source: &CorpusSource,
+    carrier: &CarrierConfig,
+    seed: u64,
+) -> Result<Vec<AudioSide>, String> {
     match source {
         CorpusSource::Synthetic {
             train_speakers,
@@ -244,84 +388,35 @@ fn build_corpus_splits(
             sides_per_speaker,
             side_seconds,
         } => {
-            if *train_speakers == 0
-                || *dev_speakers == 0
-                || *sides_per_speaker == 0
-                || *side_seconds < 2
-            {
+            if *test_speakers == 0 || *sides_per_speaker == 0 {
                 return Err(
-                    "Synthetic corpus requires train_speakers >= 1, dev_speakers >= 1, sides_per_speaker >= 1, side_seconds >= 2"
+                    "Synthetic benchmark requires test_speakers >= 1 and sides_per_speaker >= 1"
                         .to_string(),
                 );
             }
-            let make_split = |prefix: &str, spk_offset: usize, n_spk: usize| -> Vec<AudioSide> {
-                let mut specs = Vec::with_capacity(n_spk * sides_per_speaker);
-                for s in 0..n_spk {
-                    for side in 0..*sides_per_speaker {
-                        specs.push((spk_offset + s, side));
-                    }
-                }
-                specs
-                    .into_par_iter()
-                    .map(|(spk_id, side_idx)| AudioSide {
-                        side_id: format!("{prefix}_spk{spk_id:03}_side{side_idx}"),
-                        samples: synthesize_speaker_speech(
-                            *side_seconds,
-                            carrier.fs,
-                            spk_id,
-                            side_idx,
-                            seed,
-                        ),
-                    })
-                    .collect()
-            };
-
-            let train = make_split("train", 0, *train_speakers);
-            let dev = make_split("dev", *train_speakers, *dev_speakers);
-            let test = make_split("test", *train_speakers + *dev_speakers, *test_speakers);
-            Ok(CorpusSplits { train, dev, test })
+            let spk_offset = train_speakers
+                .checked_add(*dev_speakers)
+                .ok_or_else(|| "train_speakers + dev_speakers overflow".to_string())?;
+            synth_split_sides(
+                "test",
+                spk_offset,
+                *test_speakers,
+                *sides_per_speaker,
+                *side_seconds,
+                carrier.fs,
+                seed,
+            )
         }
         CorpusSource::WavDirectory { dir, side_seconds } => {
-            if *side_seconds < 2 {
-                return Err("WavDirectory side_seconds must be >= 2".to_string());
-            }
-            let mut paths = Vec::new();
-            collect_wav_paths(dir, &mut paths)?;
-            paths.sort();
-            if paths.len() < 3 {
-                return Err(format!(
-                    "WAV directory '{}' needs at least 3 .wav files for train/dev/test splits (found {})",
-                    dir.display(),
-                    paths.len()
-                ));
-            }
-            let target_samples = side_seconds * carrier.fs;
-            let xf = carrier.crossfade_samples();
-            let loaded: Result<Vec<AudioSide>, String> = paths
-                .par_iter()
-                .enumerate()
-                .map(|(idx, path)| {
-                    let (wav, _) = read_wav_mono_16k(path)?;
-                    let fitted = fit_duration(&wav, target_samples, xf);
-                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
-                    Ok(AudioSide {
-                        side_id: format!("wav_{idx:04}_{stem}"),
-                        samples: fitted,
-                    })
-                })
-                .collect();
-            let all = loaded?;
+            let all = load_wav_dir_sides(dir, *side_seconds, carrier)?;
             let n = all.len();
             let n_train = (n / 2).max(1);
             let n_dev = ((n - n_train) / 2).max(1);
-            let train = all[..n_train].to_vec();
-            let dev = all[n_train..(n_train + n_dev).min(n)].to_vec();
-            let test = if n_train + n_dev < n {
-                all[n_train + n_dev..].to_vec()
+            if n_train + n_dev < n {
+                Ok(all[n_train + n_dev..].to_vec())
             } else {
-                dev.clone()
-            };
-            Ok(CorpusSplits { train, dev, test })
+                Ok(all[n_train..(n_train + n_dev).min(n)].to_vec())
+            }
         }
     }
 }
@@ -420,9 +515,11 @@ pub fn train_and_calibrate(cfg: &TrainingConfig) -> Result<TrainedBundle, String
     cfg.detector.validate(cfg.carrier.fs)?;
     cfg.attacks.validate()?;
 
-    let splits = build_corpus_splits(&cfg.corpus, &cfg.carrier, cfg.seed)?;
+    let splits = build_train_dev_splits(&cfg.corpus, &cfg.carrier, cfg.seed)?;
     let train_sides = splits.train;
     let dev_sides = splits.dev;
+    let train_speakers = splits.train_speakers;
+    let dev_speakers = splits.dev_speakers;
     let params = ExtractParams {
         carrier: &cfg.carrier,
         detector: &cfg.detector,
@@ -529,6 +626,8 @@ pub fn train_and_calibrate(cfg: &TrainingConfig) -> Result<TrainedBundle, String
     Ok(TrainedBundle {
         version: BUNDLE_VERSION.to_string(),
         seed: cfg.seed,
+        train_speakers,
+        dev_speakers,
         carrier: cfg.carrier.clone(),
         detector: cfg.detector.clone(),
         train_channels: TRAIN_CHANNELS.to_vec(),
@@ -691,8 +790,7 @@ pub fn run_benchmark(
     cfg: &BenchmarkConfig,
 ) -> Result<BenchmarkReport, String> {
     cfg.attacks.validate()?;
-    let splits = build_corpus_splits(&cfg.corpus, &bundle.carrier, bundle.seed)?;
-    let test_sides = splits.test;
+    let test_sides = build_test_split(&cfg.corpus, &bundle.carrier, bundle.seed)?;
     if test_sides.is_empty() {
         return Err("Benchmark test split is empty".to_string());
     }
@@ -760,10 +858,14 @@ pub fn run_benchmark(
             ("gmm", &bundle.gmm_multi, bundle.rule_gmm),
         ];
 
+        let mut gmm_multi_eer_opt = None;
         for (name, det, rule) in dets {
             let ps = score_sides(det, &pos_sides)?;
             let ns = score_sides(det, &neg_sides)?;
             let eer_res = compute_eer_and_auc(&flatten_scores(&ps), &flatten_scores(&ns))?;
+            if name == "gmm" {
+                gmm_multi_eer_opt = Some(eer_res.eer);
+            }
             let frr = 1.0 - call_accept_rate(&ps, rule);
             let far = call_accept_rate(&ns, rule);
             let tta = mean_time_to_accept(&ps, rule, bundle.carrier.window_s);
@@ -782,15 +884,12 @@ pub fn run_benchmark(
             &flatten_scores(&score_sides(&bundle.gmm_clean, &pos_sides)?),
             &flatten_scores(&score_sides(&bundle.gmm_clean, &neg_sides)?),
         )?;
-        let eer_multi = compute_eer_and_auc(
-            &flatten_scores(&score_sides(&bundle.gmm_multi, &pos_sides)?),
-            &flatten_scores(&score_sides(&bundle.gmm_multi, &neg_sides)?),
-        )?;
+        let eer_multi = gmm_multi_eer_opt.ok_or_else(|| "Missing gmm_multi EER".to_string())?;
         ablation_rows.push(GmmAblationRow {
             channel: ch,
             gmm_clean_only_eer_pct: round2(100.0 * eer_clean.eer),
-            gmm_multichannel_eer_pct: round2(100.0 * eer_multi.eer),
-            delta_eer_pct: round2(100.0 * (eer_multi.eer - eer_clean.eer)),
+            gmm_multichannel_eer_pct: round2(100.0 * eer_multi),
+            delta_eer_pct: round2(100.0 * (eer_multi - eer_clean.eer)),
         });
     }
 

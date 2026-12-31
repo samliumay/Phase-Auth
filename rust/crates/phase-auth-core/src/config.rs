@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_SAMPLE_RATE: usize = 16_000;
 pub const DEFAULT_MAX_DELAY_S: f64 = 0.02;
 pub const DEFAULT_SEED: u64 = 20_261_201;
+pub const MAX_CLOCK_TOLERANCE: i64 = 10;
+pub const MAX_SYNTH_DURATION_S: usize = 300;
 
 /// Seven representative training channels (intentionally excluding unseen codecs/noise
 /// to evaluate generalization across all 14 test channels).
@@ -61,32 +63,6 @@ pub const ALL_ATTACKS: [AttackKind; 8] = [
 
 /// Absent-class attacks used to fit `gmm_absent` (other attacks are never seen in training).
 pub const GMM_ABSENT_ATTACKS: [AttackKind; 2] = [AttackKind::Unmarked, AttackKind::WrongKey];
-
-/// Audio sampling configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioConfig {
-    pub sample_rate: usize,
-}
-
-impl Default for AudioConfig {
-    fn default() -> Self {
-        Self {
-            sample_rate: DEFAULT_SAMPLE_RATE,
-        }
-    }
-}
-
-impl AudioConfig {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.sample_rate < 4_000 || self.sample_rate > 192_000 {
-            return Err(format!(
-                "sample_rate ({}) must be within 4000..=192000 Hz",
-                self.sample_rate
-            ));
-        }
-        Ok(())
-    }
-}
 
 /// Parameters for the keyed cascaded second-order all-pass phase carrier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,6 +121,12 @@ impl CarrierConfig {
             return Err(format!(
                 "CarrierConfig.window_s must be positive, got {}",
                 self.window_s
+            ));
+        }
+        if self.window_samples() == 0 {
+            return Err(format!(
+                "CarrierConfig.window_s ({}) yields 0 samples at fs={}",
+                self.window_s, self.fs
             ));
         }
         if !self.crossfade_s.is_finite()
@@ -206,6 +188,14 @@ impl CarrierConfig {
                 "threshold_freqs_hz and threshold_ms must contain finite positive values"
                     .to_string(),
             );
+        }
+        for pair in self.threshold_freqs_hz.windows(2) {
+            if pair[1] <= pair[0] {
+                return Err(format!(
+                    "threshold_freqs_hz must be strictly increasing, got {} followed by {}",
+                    pair[0], pair[1]
+                ));
+            }
         }
         Ok(())
     }
@@ -281,8 +271,11 @@ impl DetectorConfig {
         if self.decoys == 0 {
             return Err("DetectorConfig.decoys must be >= 1".to_string());
         }
-        if self.clock_tolerance < 0 {
-            return Err("DetectorConfig.clock_tolerance must be >= 0".to_string());
+        if !(0..=MAX_CLOCK_TOLERANCE).contains(&self.clock_tolerance) {
+            return Err(format!(
+                "DetectorConfig.clock_tolerance must lie in 0..={MAX_CLOCK_TOLERANCE}, got {}",
+                self.clock_tolerance
+            ));
         }
         if !(0.0..=1.0).contains(&self.min_voiced_fraction) {
             return Err("DetectorConfig.min_voiced_fraction must lie in [0, 1]".to_string());

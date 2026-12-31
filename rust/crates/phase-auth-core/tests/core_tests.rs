@@ -714,6 +714,8 @@ fn end_to_end_rayon_train_and_calibrate_bundle_roundtrip() {
 
     let json = bundle.to_json_string().expect("bundle json");
     let parsed = TrainedBundle::from_json_str(&json).expect("bundle parse");
+    assert_eq!(parsed.train_speakers, 3);
+    assert_eq!(parsed.dev_speakers, 2);
     assert_eq!(parsed.rule_gmm.m, bundle.rule_gmm.m);
     assert_eq!(parsed.rule_gmm.n, bundle.rule_gmm.n);
     assert!((parsed.rule_gmm.threshold - bundle.rule_gmm.threshold).abs() < 1e-12);
@@ -722,4 +724,252 @@ fn end_to_end_rayon_train_and_calibrate_bundle_roundtrip() {
     let s_orig = bundle.gmm_multi.score_window(&probe).expect("orig score");
     let s_parsed = parsed.gmm_multi.score_window(&probe).expect("parsed score");
     assert!((s_orig - s_parsed).abs() < 1e-12);
+}
+
+// ---------- 11. Security, NaN, Config, FIFO, and MidCallHijack Regression Tests ----------
+
+#[test]
+fn config_and_synth_overflow_bounds_reject_malformed_parameters() {
+    // Tiny window_s that rounds to 0 samples must fail validation (no div-by-zero)
+    let tiny_win = CarrierConfig {
+        window_s: 1e-9,
+        ..CarrierConfig::default()
+    };
+    assert!(tiny_win.validate().is_err());
+
+    // Duplicate or decreasing threshold_freqs_hz must fail validation (no 0/0 NaN)
+    let dup_freqs = CarrierConfig {
+        threshold_freqs_hz: vec![500.0, 1000.0, 1000.0, 4000.0, 8000.0],
+        ..CarrierConfig::default()
+    };
+    assert!(dup_freqs.validate().is_err());
+
+    let dec_freqs = CarrierConfig {
+        threshold_freqs_hz: vec![500.0, 2000.0, 1000.0, 4000.0, 8000.0],
+        ..CarrierConfig::default()
+    };
+    assert!(dec_freqs.validate().is_err());
+
+    // Excessive clock_tolerance must fail validation
+    let bad_tol = DetectorConfig {
+        clock_tolerance: 11,
+        ..DetectorConfig::default()
+    };
+    assert!(bad_tol.validate(16_000).is_err());
+
+    let neg_tol = DetectorConfig {
+        clock_tolerance: -1,
+        ..DetectorConfig::default()
+    };
+    assert!(neg_tol.validate(16_000).is_err());
+
+    // Overflowing synthetic duration never panics or OOMs
+    assert!(synthesize_speech(usize::MAX, 16_000, 140.0, "overflow").is_empty());
+    assert!(synthesize_speech(10_000, 16_000, 140.0, "too-long").is_empty());
+
+    // Excessive side_seconds rejected by train_and_calibrate
+    let bad_train = TrainingConfig {
+        corpus: CorpusSource::Synthetic {
+            train_speakers: 2,
+            dev_speakers: 1,
+            test_speakers: 1,
+            sides_per_speaker: 1,
+            side_seconds: 1_000,
+        },
+        ..TrainingConfig::default()
+    };
+    assert!(train_and_calibrate(&bad_train).is_err());
+}
+
+#[test]
+fn gmm_nan_guard_and_strict_json_validation() {
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+    for i in 0..16 {
+        let f = i as f64 * 0.05;
+        pos.push([
+            0.6 + f,
+            2.0,
+            0.2,
+            2.5,
+            0.1,
+            0.4,
+            3.0,
+            0.2,
+            2.0,
+            2.0,
+            2.0,
+            2.0,
+        ]);
+        neg.push([
+            -0.1 - f,
+            -0.5,
+            -0.05,
+            -0.3,
+            -0.05,
+            -0.1,
+            -0.4,
+            -0.1,
+            -0.3,
+            -0.2,
+            -0.2,
+            -0.2,
+        ]);
+    }
+    let gmm = GmmDetector::fit(&pos, &neg, 2, 123).expect("fit");
+
+    // Extreme/non-finite features must NEVER produce NaN
+    for extreme in [
+        [1e200; FEATURE_DIM],
+        [-1e200; FEATURE_DIM],
+        [f64::NAN; FEATURE_DIM],
+        [f64::INFINITY; FEATURE_DIM],
+        [f64::NEG_INFINITY; FEATURE_DIM],
+    ] {
+        let s = gmm.score_one(&extreme);
+        assert!(s.is_finite(), "Extreme feature yielded non-finite LLR: {s}");
+    }
+
+    // Strict JSON validation: reject zero/negative scale, zero/negative covariance, negative/zero weights
+    let base_val: serde_json::Value =
+        serde_json::from_str(&gmm.to_json_string().expect("json")).expect("parse value");
+
+    // 1. Zero scaler.scale
+    let mut bad_scale = base_val.clone();
+    bad_scale["scaler"]["scale"][0] = serde_json::json!(0.0);
+    assert!(GmmDetector::from_json_str(&bad_scale.to_string()).is_err());
+
+    // 2. Negative scaler.scale
+    let mut neg_scale = base_val.clone();
+    neg_scale["scaler"]["scale"][3] = serde_json::json!(-1.0);
+    assert!(GmmDetector::from_json_str(&neg_scale.to_string()).is_err());
+
+    // 3. Zero covariance
+    let mut zero_cov = base_val.clone();
+    zero_cov["gmm_present"]["covariances"][0][0] = serde_json::json!(0.0);
+    assert!(GmmDetector::from_json_str(&zero_cov.to_string()).is_err());
+
+    // 4. Negative covariance
+    let mut neg_cov = base_val.clone();
+    neg_cov["gmm_absent"]["covariances"][0][2] = serde_json::json!(-0.5);
+    assert!(GmmDetector::from_json_str(&neg_cov.to_string()).is_err());
+
+    // 5. Negative weight
+    let mut neg_w = base_val.clone();
+    neg_w["gmm_present"]["weights"][0] = serde_json::json!(-0.1);
+    assert!(GmmDetector::from_json_str(&neg_w.to_string()).is_err());
+
+    // 6. All-zero weights
+    let mut zero_w = base_val.clone();
+    zero_w["gmm_present"]["weights"] = serde_json::json!([0.0, 0.0]);
+    assert!(GmmDetector::from_json_str(&zero_w.to_string()).is_err());
+
+    // 7. Mismatched n_components
+    let mut bad_k = base_val;
+    bad_k["n_components"] = serde_json::json!(5);
+    assert!(GmmDetector::from_json_str(&bad_k.to_string()).is_err());
+}
+
+#[test]
+fn read_wav_bounded_take_blocks_infinite_stream_and_oversized_files() {
+    #[cfg(unix)]
+    {
+        // /dev/zero has metadata().len() == 0 yet streams infinitely; bounded .take() must reject cleanly
+        let err = phase_auth_core::read_wav_mono_16k(std::path::Path::new("/dev/zero"));
+        assert!(err.is_err(), "/dev/zero must be rejected by bounded reader");
+        assert!(
+            err.unwrap_err().contains("exceeds maximum allowed size"),
+            "Expected size-cap error on /dev/zero"
+        );
+    }
+}
+
+#[test]
+fn mid_call_hijack_uses_window_samples_not_sample_rate() {
+    // Non-1.0 s window (0.5 s = 8000 samples at 16 kHz)
+    let carrier = CarrierConfig {
+        window_s: 0.5,
+        ..CarrierConfig::default()
+    };
+    let det_cfg = DetectorConfig::default();
+    let atk_cfg = AttackConfig::default();
+    let rule = MOfNRule {
+        threshold: 0.9487,
+        m: 3,
+        n: 4,
+    };
+    let ctx = CallContext::from_passphrase("half-sec-hijack", 11, 22, 1_500_000);
+    // 6 seconds = 12 half-second windows; hijack at window 6 (3.0 s, NOT 6.0 s!)
+    let xa = synthesize_speech(6, carrier.fs, 132.0, "half-sec-a");
+    let xb = synthesize_speech(6, carrier.fs, 194.0, "half-sec-b");
+
+    let res = simulate_mutual_call(
+        &xa,
+        &xb,
+        &ctx,
+        MutualScenario::MidCallHijack,
+        ChannelKind::Clean,
+        ChannelMode::FastApprox,
+        DEFAULT_MAX_DELAY_S,
+        &carrier,
+        &det_cfg,
+        &atk_cfg,
+        &AnalyticDetector,
+        rule,
+        Some(6),
+        42,
+    )
+    .expect("half-second hijack");
+
+    assert_eq!(res.n_windows, 12);
+    assert_eq!(res.hijack_second, Some(6));
+    assert!(
+        res.hijack_detection_delay_s.is_some(),
+        "Expected hijack at window 6 (3.0 s) to be detected inside 12 half-second windows"
+    );
+}
+
+#[test]
+fn benchmark_skips_unused_splits_and_reuses_gmm_multi_scores() {
+    let train_cfg = TrainingConfig {
+        seed: 99,
+        corpus: CorpusSource::Synthetic {
+            train_speakers: 2,
+            dev_speakers: 1,
+            test_speakers: 0, // zero test speakers during training works cleanly!
+            sides_per_speaker: 1,
+            side_seconds: 6,
+        },
+        ..TrainingConfig::default()
+    };
+    let bundle = train_and_calibrate(&train_cfg).expect("train");
+    assert_eq!(bundle.train_speakers, 2);
+    assert_eq!(bundle.dev_speakers, 1);
+
+    let bench_cfg = phase_auth_core::BenchmarkConfig {
+        corpus: CorpusSource::Synthetic {
+            train_speakers: bundle.train_speakers,
+            dev_speakers: bundle.dev_speakers,
+            test_speakers: 2,
+            sides_per_speaker: 1,
+            side_seconds: 6,
+        },
+        channels: vec![ChannelKind::Clean, ChannelKind::Opus16k],
+        attack_channels: vec![ChannelKind::Clean],
+        attack_kinds: vec![AttackKind::Unmarked, AttackKind::Reflection],
+        ..phase_auth_core::BenchmarkConfig::default()
+    };
+    let report = phase_auth_core::run_benchmark(&bundle, &bench_cfg).expect("benchmark");
+    assert_eq!(report.gmm_ablation.len(), 2);
+    for abl in &report.gmm_ablation {
+        let row = report
+            .channels
+            .iter()
+            .find(|r| r.channel == abl.channel && r.detector == "gmm")
+            .expect("gmm row");
+        assert!(
+            (row.win_eer_pct - abl.gmm_multichannel_eer_pct).abs() < 1e-9,
+            "Ablation EER must match reused gmm_multi EER"
+        );
+    }
 }

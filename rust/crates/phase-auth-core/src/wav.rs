@@ -8,6 +8,7 @@
 
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -220,19 +221,22 @@ pub fn parse_wav_base64_mono_16k(encoded: &str) -> Result<(Vec<f64>, u32), Strin
     parse_wav_mono_16k(&raw_bytes)
 }
 
-/// Read a WAV file from disk with a pre-read 16 MiB size check.
+/// Read a WAV file from disk using a bounded `.take(MAX_WAV_BYTES + 1)` reader
+/// so FIFOs, special files, and TOCTOU races cannot cause unbounded reads.
 pub fn read_wav_mono_16k(path: &Path) -> Result<(Vec<f64>, u32), String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("Failed to stat WAV file '{}': {e}", path.display()))?;
-    if meta.len() > (MAX_WAV_BYTES as u64) {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Failed to open WAV file '{}': {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_WAV_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read WAV file '{}': {e}", path.display()))?;
+    if bytes.len() > MAX_WAV_BYTES {
         return Err(format!(
             "WAV file '{}' exceeds maximum allowed size ({} MiB)",
             path.display(),
             MAX_WAV_BYTES / (1024 * 1024)
         ));
     }
-    let bytes =
-        fs::read(path).map_err(|e| format!("Failed to read WAV file '{}': {e}", path.display()))?;
     parse_wav_mono_16k(&bytes)
 }
 

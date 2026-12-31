@@ -21,15 +21,15 @@ pub mod wav;
 pub use attacks::{generate_attack, griffin_lim_resynth};
 pub use channels::{ChannelMode, apply_channel, ffmpeg_available};
 pub use config::{
-    ALL_ATTACKS, ATTACK_EVAL_CHANNELS, AttackConfig, AttackKind, AudioConfig, CarrierConfig,
-    ChannelKind, DEFAULT_MAX_DELAY_S, DEFAULT_SAMPLE_RATE, DEFAULT_SEED, DetectorConfig,
-    GMM_ABSENT_ATTACKS, MOfNRule, TEST_CHANNELS, TRAIN_CHANNELS,
+    ALL_ATTACKS, ATTACK_EVAL_CHANNELS, AttackConfig, AttackKind, CarrierConfig, ChannelKind,
+    DEFAULT_MAX_DELAY_S, DEFAULT_SAMPLE_RATE, DEFAULT_SEED, DetectorConfig, GMM_ABSENT_ATTACKS,
+    MAX_CLOCK_TOLERANCE, MAX_SYNTH_DURATION_S, MOfNRule, TEST_CHANNELS, TRAIN_CHANNELS,
 };
 pub use dsp::{
     AllPassFilter, BiquadSection, FftPlan, SosFilter, active_frame_starts, blauert_threshold_ms,
-    decoy_filters, embed_signal, fft_in_place, filter_from_rng, fit_duration, hann_window,
-    levinson_durbin, lpc_residual, normalize_peak, radius_for_group_delay,
-    synthesize_speaker_speech, synthesize_speech, window_filter,
+    decoy_filters, embed_signal, filter_from_rng, fit_duration, hann_window, levinson_durbin,
+    lpc_residual, normalize_peak, radius_for_group_delay, synthesize_speaker_speech,
+    synthesize_speech, window_filter,
 };
 pub use features::{
     FEATURE_DIM, FEATURE_NAMES, SUBBANDS_HZ, WindowFeatures, extract_signal_features,

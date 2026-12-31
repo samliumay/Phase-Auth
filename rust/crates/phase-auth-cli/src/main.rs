@@ -16,11 +16,16 @@ use phase_auth_core::{
     ALL_ATTACKS, ATTACK_EVAL_CHANNELS, AnalyticDetector, AttackConfig, AttackKind, BenchmarkConfig,
     CallContext, CarrierConfig, ChannelKind, ChannelMode, CorpusSource, DEFAULT_MAX_DELAY_S,
     DEFAULT_N_X, DEFAULT_N_Y, DEFAULT_SECRET_KEY, DEFAULT_SEED, DEFAULT_START_WINDOW, Detector,
-    DetectorConfig, Direction, GmmDetector, MOfNRule, STALE_INACTIVE_LIMIT, TEST_CHANNELS,
-    TrainedBundle, TrainingConfig, apply_channel, embed_signal, extract_signal_features,
-    generate_attack, key_fingerprint, read_wav_mono_16k, run_benchmark, sliding_status,
-    synthesize_speech, train_and_calibrate,
+    DetectorConfig, Direction, GmmDetector, MAX_SYNTH_DURATION_S, MOfNRule, STALE_INACTIVE_LIMIT,
+    TEST_CHANNELS, TrainedBundle, TrainingConfig, apply_channel, embed_signal,
+    extract_signal_features, generate_attack, key_fingerprint, read_wav_mono_16k, run_benchmark,
+    sliding_status, synthesize_speech, train_and_calibrate,
 };
+
+const MAX_CLI_SPEAKERS: usize = 500;
+const MAX_CLI_SIDES: usize = 100;
+const MAX_CLI_COMPONENTS: usize = 64;
+const MAX_CLI_SPEED_WINDOWS: usize = MAX_SYNTH_DURATION_S;
 
 fn usage() {
     eprintln!(
@@ -128,6 +133,23 @@ fn cmd_train(args: &[String]) -> Result<(), String> {
             other => return Err(format!("Unknown train option: {other}")),
         }
         i += 1;
+    }
+
+    if !(1..=MAX_CLI_SPEAKERS).contains(&train_speakers)
+        || !(1..=MAX_CLI_SPEAKERS).contains(&dev_speakers)
+    {
+        return Err(format!(
+            "--train-speakers and --dev-speakers must be in 1..={MAX_CLI_SPEAKERS}"
+        ));
+    }
+    if !(1..=MAX_CLI_SIDES).contains(&sides_per_speaker) {
+        return Err(format!("--sides must be in 1..={MAX_CLI_SIDES}"));
+    }
+    if !(2..=MAX_SYNTH_DURATION_S).contains(&side_seconds) {
+        return Err(format!("--seconds must be in 2..={MAX_SYNTH_DURATION_S}"));
+    }
+    if !(1..=MAX_CLI_COMPONENTS).contains(&gmm_components) {
+        return Err(format!("--components must be in 1..={MAX_CLI_COMPONENTS}"));
     }
 
     let corpus = match wav_dir {
@@ -243,30 +265,54 @@ fn cmd_benchmark(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let corpus = match wav_dir {
-        Some(dir) => CorpusSource::WavDirectory { dir, side_seconds },
-        None => CorpusSource::Synthetic {
-            train_speakers: 8,
-            dev_speakers: 4,
-            test_speakers,
-            sides_per_speaker,
-            side_seconds,
-        },
-    };
+    if !(1..=MAX_CLI_SPEAKERS).contains(&test_speakers) {
+        return Err(format!("--test-speakers must be in 1..={MAX_CLI_SPEAKERS}"));
+    }
+    if !(1..=MAX_CLI_SIDES).contains(&sides_per_speaker) {
+        return Err(format!("--sides must be in 1..={MAX_CLI_SIDES}"));
+    }
+    if !(2..=MAX_SYNTH_DURATION_S).contains(&side_seconds) {
+        return Err(format!("--seconds must be in 2..={MAX_SYNTH_DURATION_S}"));
+    }
 
     let t0 = Instant::now();
-    let bundle = match model_path {
-        Some(p) => TrainedBundle::load_json(&p)?,
+    let (bundle, corpus) = match model_path {
+        Some(p) => {
+            let b = TrainedBundle::load_json(&p)?;
+            // Start synthetic test speaker IDs strictly after bundle's train + dev speakers
+            // to guarantee zero speaker leakage.
+            let c = match wav_dir {
+                Some(dir) => CorpusSource::WavDirectory { dir, side_seconds },
+                None => CorpusSource::Synthetic {
+                    train_speakers: b.train_speakers,
+                    dev_speakers: b.dev_speakers,
+                    test_speakers,
+                    sides_per_speaker,
+                    side_seconds,
+                },
+            };
+            (b, c)
+        }
         None => {
             println!("No --model provided; training bundle first...");
+            let c = match wav_dir {
+                Some(dir) => CorpusSource::WavDirectory { dir, side_seconds },
+                None => CorpusSource::Synthetic {
+                    train_speakers: 8,
+                    dev_speakers: 4,
+                    test_speakers,
+                    sides_per_speaker,
+                    side_seconds,
+                },
+            };
             let train_cfg = TrainingConfig {
-                corpus: corpus.clone(),
+                corpus: c.clone(),
                 channel_mode,
                 ..TrainingConfig::default()
             };
             let b = train_and_calibrate(&train_cfg)?;
             b.save_json(&out_dir.join("trained_bundle.json"))?;
-            b
+            (b, c)
         }
     };
 
@@ -529,8 +575,8 @@ fn cmd_speed(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    if n_windows == 0 {
-        return Err("--windows must be >= 1".to_string());
+    if !(1..=MAX_CLI_SPEED_WINDOWS).contains(&n_windows) {
+        return Err(format!("--windows must be in 1..={MAX_CLI_SPEED_WINDOWS}"));
     }
 
     let carrier = CarrierConfig::default();

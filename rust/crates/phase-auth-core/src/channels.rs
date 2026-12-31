@@ -6,12 +6,15 @@
 //! round-tripping when requested and installed on the host.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::ChannelKind;
 use crate::dsp::{BiquadSection, FftPlan, SosFilter};
@@ -255,6 +258,66 @@ fn ffmpeg_codec_spec(kind: ChannelKind) -> Option<(&'static [&'static str], &'st
     }
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create_exclusive(prefix: &str) -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+
+        for attempt in 0u64..16 {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut hasher = Sha256::new();
+            hasher.update(prefix.as_bytes());
+            hasher.update(pid.to_be_bytes());
+            hasher.update(seq.to_be_bytes());
+            hasher.update(nanos.to_be_bytes());
+            hasher.update(attempt.to_be_bytes());
+            #[cfg(unix)]
+            {
+                use std::io::Read as _;
+                if let Ok(mut f) = fs::File::open("/dev/urandom") {
+                    let mut rnd = [0u8; 16];
+                    if f.read_exact(&mut rnd).is_ok() {
+                        hasher.update(rnd);
+                    }
+                }
+            }
+            let digest = hasher.finalize();
+            let mut suffix = String::with_capacity(24);
+            for b in &digest[..12] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut suffix, "{b:02x}");
+            }
+            let path = base.join(format!("{prefix}_{pid}_{suffix}"));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed to create exclusive temp dir: {e}")),
+            }
+        }
+        Err("Failed to create exclusive temp dir after 16 attempts".to_string())
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn ffmpeg_roundtrip(
     x: &[f64],
     fs: usize,
@@ -264,51 +327,27 @@ fn ffmpeg_roundtrip(
     if x.is_empty() {
         return Ok(Vec::new());
     }
-    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("phase_auth_ff_{pid}_{id}"));
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
-
-    let cleanup = || {
-        let _ = fs::remove_dir_all(&dir);
-    };
-
-    let in_wav = dir.join("in.wav");
-    let mid_file = dir.join(format!("mid.{ext}"));
-    let out_wav = dir.join("out.wav");
+    let tmp = TempDirGuard::create_exclusive("phase_auth_ff")?;
+    let in_wav = tmp.path.join("in.wav");
+    let mid_file = tmp.path.join(format!("mid.{ext}"));
+    let out_wav = tmp.path.join("out.wav");
 
     let clipped: Vec<f64> = x.iter().map(|&v| v.clamp(-0.99, 0.99)).collect();
-    let wav_bytes = match encode_wav_pcm16(&clipped, fs as u32) {
-        Ok(b) => b,
-        Err(e) => {
-            cleanup();
-            return Err(e);
-        }
-    };
-    if let Err(e) = fs::write(&in_wav, wav_bytes) {
-        cleanup();
-        return Err(format!("Failed to write temp WAV: {e}"));
-    }
+    let wav_bytes = encode_wav_pcm16(&clipped, fs as u32)?;
+    fs::write(&in_wav, wav_bytes).map_err(|e| format!("Failed to write temp WAV: {e}"))?;
 
     let enc = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(&in_wav)
         .args(enc_args)
         .arg(&mid_file)
-        .output();
-    match enc {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            cleanup();
-            return Err(format!(
-                "ffmpeg encode failed ({ext}): {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Err(e) => {
-            cleanup();
-            return Err(format!("Failed to invoke ffmpeg: {e}"));
-        }
+        .output()
+        .map_err(|e| format!("Failed to invoke ffmpeg: {e}"))?;
+    if !enc.status.success() {
+        return Err(format!(
+            "ffmpeg encode failed ({ext}): {}",
+            String::from_utf8_lossy(&enc.stderr).trim()
+        ));
     }
 
     let fs_str = fs.to_string();
@@ -317,30 +356,17 @@ fn ffmpeg_roundtrip(
         .arg(&mid_file)
         .args(["-ar", &fs_str, "-ac", "1", "-c:a", "pcm_s16le"])
         .arg(&out_wav)
-        .output();
-    match dec {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            cleanup();
-            return Err(format!(
-                "ffmpeg decode failed ({ext}): {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Err(e) => {
-            cleanup();
-            return Err(format!("Failed to invoke ffmpeg decode: {e}"));
-        }
+        .output()
+        .map_err(|e| format!("Failed to invoke ffmpeg decode: {e}"))?;
+    if !dec.status.success() {
+        return Err(format!(
+            "ffmpeg decode failed ({ext}): {}",
+            String::from_utf8_lossy(&dec.stderr).trim()
+        ));
     }
 
-    let decoded_bytes = match fs::read(&out_wav) {
-        Ok(b) => b,
-        Err(e) => {
-            cleanup();
-            return Err(format!("Failed to read decoded WAV: {e}"));
-        }
-    };
-    cleanup();
+    let decoded_bytes =
+        fs::read(&out_wav).map_err(|e| format!("Failed to read decoded WAV: {e}"))?;
 
     let (y, _) = parse_wav_raw(&decoded_bytes, fs)?;
     if y.len() >= x.len() {

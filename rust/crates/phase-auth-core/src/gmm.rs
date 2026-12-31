@@ -12,6 +12,7 @@
 use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -97,8 +98,41 @@ impl StandardScaler {
     }
 }
 
+/// Precomputed per-component constants for fast, allocation-free diagonal Gaussian scoring.
+#[derive(Debug, Clone)]
+struct GmmEvalCache {
+    /// `ln(w_c) - 0.5 * (D * ln(2*pi) + sum_d ln(cov_cd))`
+    log_const: Vec<f64>,
+    /// `1.0 / cov_cd`
+    inv_covs: Vec<[f64; FEATURE_DIM]>,
+}
+
+impl GmmEvalCache {
+    fn build(weights: &[f64], covariances: &[[f64; FEATURE_DIM]]) -> Self {
+        let k = weights.len().min(covariances.len());
+        let d_log_2pi = (FEATURE_DIM as f64) * (2.0 * PI).ln();
+        let mut log_const = Vec::with_capacity(k);
+        let mut inv_covs = Vec::with_capacity(k);
+        for c in 0..k {
+            let mut log_det = 0.0;
+            let mut inv = [0.0; FEATURE_DIM];
+            for d in 0..FEATURE_DIM {
+                let v = covariances[c][d].max(1e-12);
+                log_det += v.ln();
+                inv[d] = 1.0 / v;
+            }
+            log_const.push(weights[c].max(1e-300).ln() - 0.5 * (d_log_2pi + log_det));
+            inv_covs.push(inv);
+        }
+        Self {
+            log_const,
+            inv_covs,
+        }
+    }
+}
+
 /// Diagonal-covariance Gaussian Mixture Model trained via Expectation-Maximization.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagonalGmm {
     pub n_components: usize,
     pub reg_covar: f64,
@@ -108,6 +142,21 @@ pub struct DiagonalGmm {
     pub converged: bool,
     pub n_iter: usize,
     pub lower_bound: f64,
+    #[serde(skip)]
+    eval_cache: OnceLock<GmmEvalCache>,
+}
+
+impl PartialEq for DiagonalGmm {
+    fn eq(&self, other: &Self) -> bool {
+        self.n_components == other.n_components
+            && self.reg_covar == other.reg_covar
+            && self.weights == other.weights
+            && self.means == other.means
+            && self.covariances == other.covariances
+            && self.converged == other.converged
+            && self.n_iter == other.n_iter
+            && self.lower_bound == other.lower_bound
+    }
 }
 
 impl DiagonalGmm {
@@ -192,28 +241,50 @@ impl DiagonalGmm {
             for (i, x) in data.iter().enumerate() {
                 let mut max_ll = f64::NEG_INFINITY;
                 for c in 0..k {
-                    let ll = log_weights[c] + log_norm_const[c]
-                        - 0.5 * quad_form(x, &means[c], &inv_covs[c]);
+                    let q = quad_form(x, &means[c], &inv_covs[c]);
+                    let ll = if q.is_finite() {
+                        log_weights[c] + log_norm_const[c] - 0.5 * q
+                    } else {
+                        f64::NEG_INFINITY
+                    };
                     comp_ll[c] = ll;
                     if ll > max_ll {
                         max_ll = ll;
                     }
                 }
+
+                let row_off = i * k;
+                if !max_ll.is_finite() {
+                    let uniform = 1.0 / (k as f64);
+                    for c in 0..k {
+                        resp[row_off + c] = uniform;
+                    }
+                    total_ll += -1e30;
+                    continue;
+                }
+
                 let mut sum_exp = 0.0;
                 for &ll in &comp_ll {
                     sum_exp += (ll - max_ll).exp();
                 }
-                let lse = max_ll + sum_exp.ln();
+                let lse = if sum_exp > 0.0 && sum_exp.is_finite() {
+                    max_ll + sum_exp.ln()
+                } else {
+                    max_ll
+                };
                 total_ll += lse;
 
-                let row_off = i * k;
                 for c in 0..k {
-                    resp[row_off + c] = (comp_ll[c] - lse).exp();
+                    let r = (comp_ll[c] - lse).exp();
+                    resp[row_off + c] = if r.is_finite() { r } else { 0.0 };
                 }
             }
 
             lower_bound = total_ll / (n as f64);
-            if (lower_bound - prev_lower_bound).abs() < tol {
+            if lower_bound.is_finite()
+                && prev_lower_bound.is_finite()
+                && (lower_bound - prev_lower_bound).abs() < tol
+            {
                 converged = true;
                 break;
             }
@@ -231,6 +302,8 @@ impl DiagonalGmm {
             );
         }
 
+        let eval_cache = OnceLock::new();
+        let _ = eval_cache.set(GmmEvalCache::build(&weights, &covariances));
         Ok(Self {
             n_components: k,
             reg_covar,
@@ -240,74 +313,121 @@ impl DiagonalGmm {
             converged,
             n_iter,
             lower_bound,
+            eval_cache,
         })
     }
 
-    /// Evaluate `log p(x | GMM)` via numerically stable `logsumexp`.
+    #[inline]
+    fn cache(&self) -> &GmmEvalCache {
+        self.eval_cache
+            .get_or_init(|| GmmEvalCache::build(&self.weights, &self.covariances))
+    }
+
+    /// Evaluate `log p(x | GMM)` via precomputed per-component constants and stable `logsumexp`.
     #[inline]
     pub fn score_sample(&self, x: &[f64; FEATURE_DIM]) -> f64 {
-        let d_log_2pi = (FEATURE_DIM as f64) * (2.0 * PI).ln();
+        if !x.iter().all(|v| v.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        let cache = self.cache();
+        let k = self
+            .n_components
+            .min(self.means.len())
+            .min(cache.log_const.len())
+            .min(cache.inv_covs.len());
+        if k == 0 {
+            return f64::NEG_INFINITY;
+        }
+
         let mut max_ll = f64::NEG_INFINITY;
-        let mut vals = [0.0_f64; 32];
-        let k = self.n_components;
+        let mut vals = [f64::NEG_INFINITY; 32];
 
         if k <= vals.len() {
             for (c, slot) in vals.iter_mut().enumerate().take(k) {
-                let ll = component_log_prob(
-                    x,
-                    self.weights[c],
-                    &self.means[c],
-                    &self.covariances[c],
-                    d_log_2pi,
-                );
+                let q = quad_form(x, &self.means[c], &cache.inv_covs[c]);
+                let ll = if q.is_finite() {
+                    cache.log_const[c] - 0.5 * q
+                } else {
+                    f64::NEG_INFINITY
+                };
                 *slot = ll;
                 if ll > max_ll {
                     max_ll = ll;
                 }
             }
+            if !max_ll.is_finite() {
+                return f64::NEG_INFINITY;
+            }
             let mut sum = 0.0;
             for &ll in &vals[..k] {
                 sum += (ll - max_ll).exp();
             }
-            max_ll + sum.ln()
+            if sum > 0.0 && sum.is_finite() {
+                max_ll + sum.ln()
+            } else {
+                max_ll
+            }
         } else {
             let mut heap_vals = Vec::with_capacity(k);
             for c in 0..k {
-                let ll = component_log_prob(
-                    x,
-                    self.weights[c],
-                    &self.means[c],
-                    &self.covariances[c],
-                    d_log_2pi,
-                );
+                let q = quad_form(x, &self.means[c], &cache.inv_covs[c]);
+                let ll = if q.is_finite() {
+                    cache.log_const[c] - 0.5 * q
+                } else {
+                    f64::NEG_INFINITY
+                };
                 heap_vals.push(ll);
                 if ll > max_ll {
                     max_ll = ll;
                 }
             }
+            if !max_ll.is_finite() {
+                return f64::NEG_INFINITY;
+            }
             let sum: f64 = heap_vals.iter().map(|&ll| (ll - max_ll).exp()).sum();
-            max_ll + sum.ln()
+            if sum > 0.0 && sum.is_finite() {
+                max_ll + sum.ln()
+            } else {
+                max_ll
+            }
         }
     }
-}
 
-#[inline]
-fn component_log_prob(
-    x: &[f64; FEATURE_DIM],
-    weight: f64,
-    mean: &[f64; FEATURE_DIM],
-    cov: &[f64; FEATURE_DIM],
-    d_log_2pi: f64,
-) -> f64 {
-    let mut log_det = 0.0;
-    let mut quad = 0.0;
-    for d in 0..FEATURE_DIM {
-        let v = cov[d].max(1e-12);
-        log_det += v.ln();
-        let diff = x[d] - mean[d];
-        quad += (diff * diff) / v;
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        if self.n_components == 0
+            || self.n_components != self.weights.len()
+            || self.n_components != self.means.len()
+            || self.n_components != self.covariances.len()
+        {
+            return Err(format!("{name} has inconsistent component dimensions"));
+        }
+        if !self.reg_covar.is_finite() || self.reg_covar <= 0.0 {
+            return Err(format!("{name}.reg_covar must be finite and positive"));
+        }
+        let mut w_sum = 0.0;
+        for (c, &w) in self.weights.iter().enumerate() {
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!("{name}.weights[{c}] must be finite and >= 0.0"));
+            }
+            w_sum += w;
+        }
+        if !w_sum.is_finite() || w_sum <= 0.0 {
+            return Err(format!("{name}.weights must sum to a positive value"));
+        }
+        for (c, mean) in self.means.iter().enumerate() {
+            if !mean.iter().all(|v| v.is_finite()) {
+                return Err(format!("{name}.means[{c}] contains non-finite value"));
+            }
+        }
+        for (c, cov) in self.covariances.iter().enumerate() {
+            if !cov.iter().all(|v| v.is_finite() && *v > 0.0) {
+                return Err(format!(
+                    "{name}.covariances[{c}] must contain only finite positive values"
+                ));
+            }
+        }
+        Ok(())
     }
-    weight.max(1e-300).ln() - 0.5 * (d_log_2pi + log_det + quad)
 }
 
 #[inline]
@@ -573,10 +693,27 @@ impl GmmDetector {
     }
 
     /// Score a single 12-D feature vector as `LLR(x) = log p(x|present) - log p(x|absent)`.
+    /// Guards against overflow/underflow so extreme feature values never produce `NaN`.
     #[inline]
     pub fn score_one(&self, feat: &[f64; FEATURE_DIM]) -> f64 {
+        if !feat.iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
         let scaled = self.scaler.transform_one(feat);
-        self.gmm_present.score_sample(&scaled) - self.gmm_absent.score_sample(&scaled)
+        if !scaled.iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
+        let lp = self.gmm_present.score_sample(&scaled);
+        let la = self.gmm_absent.score_sample(&scaled);
+        if lp.is_finite() && la.is_finite() {
+            lp - la
+        } else if lp == la {
+            0.0
+        } else if lp > la {
+            1e6
+        } else {
+            -1e6
+        }
     }
 
     pub fn to_json_string(&self) -> Result<String, String> {
@@ -613,18 +750,33 @@ impl GmmDetector {
         if self.n_components == 0 {
             return Err("GmmDetector.n_components must be >= 1".to_string());
         }
-        for (name, gmm) in [
-            ("gmm_present", &self.gmm_present),
-            ("gmm_absent", &self.gmm_absent),
-        ] {
-            if gmm.n_components != gmm.weights.len()
-                || gmm.n_components != gmm.means.len()
-                || gmm.n_components != gmm.covariances.len()
-                || gmm.n_components == 0
-            {
-                return Err(format!("{name} has inconsistent component dimensions"));
-            }
+        if !self.reg_covar.is_finite() || self.reg_covar <= 0.0 {
+            return Err("GmmDetector.reg_covar must be finite and positive".to_string());
         }
+        if self.max_iter == 0 {
+            return Err("GmmDetector.max_iter must be >= 1".to_string());
+        }
+        if !self.tol.is_finite() || self.tol < 0.0 {
+            return Err("GmmDetector.tol must be finite and non-negative".to_string());
+        }
+        if !self.scaler.mean.iter().all(|v| v.is_finite()) {
+            return Err("GmmDetector.scaler.mean must contain only finite values".to_string());
+        }
+        if !self.scaler.scale.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err(
+                "GmmDetector.scaler.scale must contain only finite positive values".to_string(),
+            );
+        }
+        self.gmm_present.validate("gmm_present")?;
+        self.gmm_absent.validate("gmm_absent")?;
+        if self.gmm_present.n_components != self.n_components
+            || self.gmm_absent.n_components != self.n_components
+        {
+            return Err("GmmDetector.n_components does not match class GMMs".to_string());
+        }
+        // Warm evaluation caches eagerly after validation.
+        let _ = self.gmm_present.cache();
+        let _ = self.gmm_absent.cache();
         Ok(())
     }
 }

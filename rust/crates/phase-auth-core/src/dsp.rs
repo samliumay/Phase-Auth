@@ -671,56 +671,6 @@ impl FftPlan {
     }
 }
 
-/// One-shot in-place radix-2 Cooley-Tukey FFT (`inverse = true` divides by `N`).
-pub fn fft_in_place(buf: &mut [(f64, f64)], inverse: bool) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two());
-    if n <= 1 {
-        return;
-    }
-
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let angle = sign * 2.0 * PI / (len as f64);
-        let wlen = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let mut w = (1.0, 0.0);
-            for k in 0..half {
-                let u = buf[start + k];
-                let v_raw = buf[start + k + half];
-                let v = (w.0 * v_raw.0 - w.1 * v_raw.1, w.0 * v_raw.1 + w.1 * v_raw.0);
-                buf[start + k] = (u.0 + v.0, u.1 + v.1);
-                buf[start + k + half] = (u.0 - v.0, u.1 - v.1);
-                w = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
-            }
-        }
-        len <<= 1;
-    }
-
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for val in buf.iter_mut() {
-            val.0 *= inv_n;
-            val.1 *= inv_n;
-        }
-    }
-}
-
 /// Linear-interpolated quantile matching `numpy.quantile(sorted, q)` (expects sorted non-empty slice).
 pub fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     debug_assert!(!sorted.is_empty());
@@ -946,8 +896,11 @@ fn synthesize_speech_with_rng(
     syll_rate_hz: f64,
     rng: &mut KeyedRng,
 ) -> Vec<f64> {
-    let n = duration_s * fs;
-    if n == 0 {
+    const MAX_SYNTH_SAMPLES: usize = 300 * 192_000;
+    let Some(n) = duration_s.checked_mul(fs) else {
+        return Vec::new();
+    };
+    if n == 0 || n > MAX_SYNTH_SAMPLES {
         return Vec::new();
     }
     let fs_f = fs as f64;
