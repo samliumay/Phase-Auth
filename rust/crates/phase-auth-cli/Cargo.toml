@@ -1,0 +1,18 @@
+[package]
+name = "phase-auth-cli"
+description = "CLI for training, benchmarking, verifying, and profiling the pure-Rust Phase-Auth engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "phase-auth"
+path = "src/main.rs"
+
+[dependencies]
+phase-auth-core = { path = "../phase-auth-core" }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

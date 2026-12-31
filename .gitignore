@@ -23,3 +23,6 @@ gradio_demo/recordings/
 desktop/node_modules/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+
+# Pure-Rust workspace build artifacts (keep rust/Cargo.lock committed)
+rust/target/

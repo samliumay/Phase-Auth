@@ -1,0 +1,16 @@
+[package]
+name = "phase-auth-core"
+description = "Pure-Rust Phase-Auth DSP, 12-D LPC-STFT feature extractor, Dual-GMM EM trainer, channels, attacks, and mutual verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+hmac.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
