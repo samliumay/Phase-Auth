@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phase-Auth — Mutual Voice-Call Authentication</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="8"/>
+        <path class="wave-a" d="M5 16c2.5-6 5.5-6 8 0s5.5 6 8 0 4-5 6 0" fill="none" stroke-width="2.1" stroke-linecap="round"/>
+        <path class="wave-b" d="M5 16c2.5-3.5 5.5 6 8 0s5.5-6 8 0 4 4 6 0" fill="none" stroke-width="2.1" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <strong>Phase-Auth</strong>
+        <span class="subtitle">Keyed All-Pass Phase Watermark &amp; Blind LPC-STFT Mutual Verifier</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="runBadge" class="badge">Ready</span>
+      <button id="themeBtn" type="button" class="quiet">Theme: system</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- ===== Left Column: Call Session Controls ===== -->
+    <aside class="controls-col">
+      <form id="simForm" class="card panel">
+        <div class="panel-head">
+          <h2>Call Session</h2>
+          <span class="meta">16 kHz · 3-pole AP</span>
+        </div>
+
+        <fieldset>
+          <legend>Shared Secret &amp; Counters</legend>
+          <label>
+            Shared Session Key
+            <div class="input-row">
+              <input id="sessionKey" name="session_key" type="text" value="phase-auth-shared-secret-2026" spellcheck="false" autocomplete="off" required>
+              <button id="randKeyBtn" type="button" title="Generate random session key">New</button>
+            </div>
+          </label>
+          <div class="two">
+            <label>Counter n<sub>X</sub><input id="counterNx" name="n_x" type="number" min="0" value="42" required></label>
+            <label>Counter n<sub>Y</sub><input id="counterNy" name="n_y" type="number" min="0" value="77" required></label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Threat Model &amp; Channel</legend>
+          <label>
+            Attack Scenario (Caller B)
+            <select id="scenario" name="scenario"></select>
+          </label>
+          <label>
+            Voice Channel Preset
+            <select id="channel" name="channel"></select>
+          </label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Decision Rule (Sliding M-of-N)</legend>
+          <div class="three">
+            <label>Threshold θ<input id="threshold" name="threshold" type="number" step="0.0001" value="0.9487" required></label>
+            <label>Quorum M<input id="quorumM" name="quorum_m" type="number" min="1" max="20" value="4" required></label>
+            <label>Window N<input id="quorumN" name="quorum_n" type="number" min="1" max="20" value="5" required></label>
+          </div>
+          <div class="two">
+            <label>Duration (s)<input id="durationS" name="duration_s" type="number" min="5" max="30" value="12" required></label>
+            <label>Strength (×BL)<input id="strength" name="strength" type="number" min="0.2" max="2.5" step="0.1" value="1.0" required></label>
+          </div>
+        </fieldset>
+
+        <button id="runBtn" type="submit" class="primary run-btn">Run Mutual Auth Call</button>
+      </form>
+
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>Verify Custom WAV</h2>
+          <span class="meta">PCM 8/16/24 · F32</span>
+        </div>
+        <p class="meta">Upload a mono or stereo WAV clip (≥ 1 s) to embed, pass through the selected attack/channel, and verify blindly.</p>
+        <label class="file-label">
+          Audio File (.wav)
+          <input id="wavInput" type="file" accept=".wav,audio/wav">
+        </label>
+        <button id="wavBtn" type="button" disabled>Verify Uploaded WAV</button>
+      </section>
+
+      <section class="card panel">
+        <div class="panel-head">
+          <h2>Filter Inspector</h2>
+          <span id="keyFp" class="mono meta">—</span>
+        </div>
+        <div class="two">
+          <label>
+            Direction
+            <select id="inspectDir">
+              <option value="a_to_b">A → B</option>
+              <option value="b_to_a">B → A</option>
+            </select>
+          </label>
+          <label>
+            Window Offset
+            <input id="inspectWin" type="number" min="0" max="999" value="0">
+          </label>
+        </div>
+        <div id="poleList" class="pole-list"></div>
+        <p id="magCheck" class="meta mono"></p>
+      </section>
+    </aside>
+
+    <!-- ===== Right Column: Verdict, Interactive Charts & Audit Table ===== -->
+    <section class="results-col">
+      <div id="errorBanner" class="error-banner" hidden></div>
+
+      <section id="verdictHero" class="hero" data-state="idle">
+        <div class="hero-top">
+          <div class="hero-copy">
+            <p id="verdictBadge" class="hero-state">READY</p>
+            <h1 id="verdictHeadline">Run a call simulation to verify mutual phase auth</h1>
+            <p id="verdictSub" class="hero-sub">Both endpoints derive 3-pole all-pass filters every second via HMAC-SHA256 and verify blindly using order-16 LPC + STFT phase coherence against 8 public decoys.</p>
+          </div>
+          <div class="hero-verdict-pill" id="verdictStamp">IDLE</div>
+        </div>
+        <div class="kpi-strip">
+          <div class="kpi">
+            <span>B checks A</span>
+            <strong id="kpiBChecksA">—</strong>
+          </div>
+          <div class="kpi">
+            <span>A checks B</span>
+            <strong id="kpiAChecksB">—</strong>
+          </div>
+          <div class="kpi">
+            <span>PESQ-WB</span>
+            <strong id="kpiPesq">—</strong>
+          </div>
+          <div class="kpi">
+            <span>STOI</span>
+            <strong id="kpiStoi">—</strong>
+          </div>
+          <div class="kpi">
+            <span>Channel SNR</span>
+            <strong id="kpiSnr">—</strong>
+          </div>
+        </div>
+      </section>
+
+      <section class="card chart-card">
+        <div class="card-head">
+          <div>
+            <h2>Window-by-Window Auth Score Timeline</h2>
+            <p id="timelineMeta" class="meta">Decoy-normalized blind LLR score per 1 s window; dashed line marks threshold θ.</p>
+          </div>
+          <div class="legend">
+            <span class="leg-item"><i class="swatch blue"></i>B checks A</span>
+            <span class="leg-item"><i class="swatch red"></i>A checks B</span>
+            <span class="leg-item"><i class="swatch dash"></i>Threshold θ</span>
+            <span class="leg-item"><i class="swatch ok"></i>M/N Pass</span>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="timelineCanvas" height="250"></canvas>
+          <div id="timelineTip" class="tooltip" hidden></div>
+        </div>
+      </section>
+
+      <section class="card chart-card">
+        <div class="card-head">
+          <div>
+            <h2 id="signalChartTitle">All-Pass Phase &amp; Group-Delay Response</h2>
+            <p id="signalChartSub" class="meta">Exact unit magnitude |H(e<sup>jω</sup>)| = 1.0 with peak group delay capped to the Blauert-Laws (1978) audibility curve.</p>
+          </div>
+          <div class="seg-tabs" role="tablist">
+            <button type="button" role="tab" id="tabPhase" aria-selected="true" data-tab="phase">Phase &amp; Group Delay</button>
+            <button type="button" role="tab" id="tabWave" aria-selected="false" data-tab="wave">Waveform Comparison</button>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="signalCanvas" height="220"></canvas>
+        </div>
+      </section>
+
+      <section class="card audit-card">
+        <div class="card-head">
+          <div>
+            <h2>Call Audit Log</h2>
+            <p id="auditMeta" class="meta">Second-by-second VAD status, blind verification scores, and sliding M-of-N mutual verdict.</p>
+          </div>
+          <span id="sourceTag" class="meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Window</th>
+                <th>VAD (A / B)</th>
+                <th class="num">Score B←A</th>
+                <th class="num">Score A←B</th>
+                <th>B checks A</th>
+                <th>A checks B</th>
+                <th>Mutual Verdict</th>
+              </tr>
+            </thead>
+            <tbody id="auditBody">
+              <tr><td colspan="7" class="empty-cell">No simulation run yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+</div>
+</body>
+</html>

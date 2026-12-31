@@ -69,6 +69,14 @@ For the live headset call and call simulator in `gradio_demo/` (isolated `.venv`
 gradio_demo/run_demo.sh
 ```
 
+## Desktop app
+
+A standalone Rust + Tauri 2 desktop workbench lives in `desktop/` with a pure-Rust keyed all-pass DSP engine, blind LPC-STFT verifier (`M=4/5`, `theta=0.9487`), WAV verification, and interactive phase/score timelines.
+
+```bash
+cd desktop && npm install && npm run dev    # Launch desktop app (or `npm run test` / `npm run lint`)
+```
+
 To reproduce the LibriSpeech benchmark, place `dev-clean` and `test-clean` at `../benchmark/raw/LibriSpeech/` and run:
 
 ```bash
@@ -101,6 +109,7 @@ phase_auth/
     cli.py                 phase-auth CLI (data, validate, run, mutual, report)
   tests/test_phase_auth.py Unit and integration tests
 gradio_demo/               Interactive live-call and call-simulator web demo
+desktop/                   Standalone Rust + Tauri 2 desktop workbench (`src-tauri/`, `ui/`)
 LICENSE                    Apache License 2.0
 ```
 

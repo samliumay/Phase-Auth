@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-inspect-filter-response"
+description = "Enables the inspect_filter_response command without any pre-configured scope."
+commands.allow = ["inspect_filter_response"]
+
+[[permission]]
+identifier = "deny-inspect-filter-response"
+description = "Denies the inspect_filter_response command without any pre-configured scope."
+commands.deny = ["inspect_filter_response"]

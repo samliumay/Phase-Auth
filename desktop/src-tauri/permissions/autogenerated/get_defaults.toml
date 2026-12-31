@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-defaults"
+description = "Enables the get_defaults command without any pre-configured scope."
+commands.allow = ["get_defaults"]
+
+[[permission]]
+identifier = "deny-get-defaults"
+description = "Denies the get_defaults command without any pre-configured scope."
+commands.deny = ["get_defaults"]

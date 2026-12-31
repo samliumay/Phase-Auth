@@ -1,0 +1,19 @@
+{
+  "name": "phase-auth-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Desktop app (Tauri 2) for Phase-Auth: continuous mutual voice-call authentication via keyed all-pass phase patterns.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "lint": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "build": "tauri build --bundles deb && tauri build --bundles appimage --config src-tauri/tauri.appimage.conf.json",
+    "build:appimage": "tauri build --bundles appimage --config src-tauri/tauri.appimage.conf.json",
+    "build:deb": "tauri build --bundles deb"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

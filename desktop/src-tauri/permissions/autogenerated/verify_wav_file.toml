@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-verify-wav-file"
+description = "Enables the verify_wav_file command without any pre-configured scope."
+commands.allow = ["verify_wav_file"]
+
+[[permission]]
+identifier = "deny-verify-wav-file"
+description = "Denies the verify_wav_file command without any pre-configured scope."
+commands.deny = ["verify_wav_file"]

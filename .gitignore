@@ -18,3 +18,8 @@ gradio_demo/gmm_cache.pkl
 
 # Voice recordings of the live demo: private, never committed
 gradio_demo/recordings/
+
+# Desktop app (Tauri + Rust) build artifacts
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
